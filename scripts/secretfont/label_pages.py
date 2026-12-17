@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """字形标签 v3：栅格粗筛 + 轮廓倒角距离精排。"""
-import base64, json, re, struct, sys, time
+import base64, json, os, re, struct, sys, time
 from pathlib import Path
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = ROOT / ".local" / "probe"
-REF = "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc"
-REF_INDEX = 2
+DEFAULT_REF = "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc"
+REF = os.environ.get("CHAOXING_SECRETFONT_REF", DEFAULT_REF)
+REF_INDEX = int(
+    os.environ.get(
+        "CHAOXING_SECRETFONT_REF_INDEX",
+        "2" if REF == DEFAULT_REF else "0",
+    )
+)
 EM = 200
 GRID = 32
 SHORTLIST = 40
@@ -31,6 +36,8 @@ def cmap_of(data):
         platform, encoding, offset = struct.unpack_from(">HHI", data, start + 4 + index * 8)
         if platform == 3 and encoding == 1 and struct.unpack_from(">H", data, start + offset)[0] == 4:
             sub = start + offset
+    if sub is None:
+        raise ValueError("字体缺少 Windows Unicode BMP (format 4) cmap 子表")
     segx2 = struct.unpack_from(">H", data, sub + 6)[0]
     segments = segx2 // 2
     ends = struct.unpack_from(">%dH" % segments, data, sub + 14)
@@ -52,6 +59,8 @@ def cmap_of(data):
 
 
 def render_em(font, char):
+    from PIL import Image, ImageDraw
+
     canvas = Image.new("L", (EM, EM), 0)
     ImageDraw.Draw(canvas).text((EM // 2, int(EM * 0.8)), char, font=font, fill=255, anchor="ms")
     return canvas.resize((GRID, GRID), Image.LANCZOS)
@@ -71,8 +80,13 @@ def candidates():
 def reference():
     global _reference
     if _reference is None:
+        if not Path(REF).is_file():
+            raise FileNotFoundError(
+                f"未找到参考字体文件: {REF}（可通过 CHAOXING_SECRETFONT_REF 指定）"
+            )
         from fontTools.ttLib import TTFont
         from fontTools.pens.recordingPen import RecordingPen
+        from PIL import ImageFont
         font = TTFont(REF, fontNumber=REF_INDEX, lazy=True)
         glyphset = font.getGlyphSet()
         cmap = font.getBestCmap()
@@ -241,11 +255,14 @@ def chamfer(a, b, limit=180):
 
 
 def label_page(path):
+    from PIL import ImageChops, ImageFont, ImageStat
+
     html = Path(path).read_text(encoding="utf-8")
     match = re.search(r"base64,(.*?)'\)", html, re.S)
     if not match:
         return None
     data = base64.b64decode(match.group(1))
+    PROBE.mkdir(parents=True, exist_ok=True)
     font_path = PROBE / (Path(path).stem + ".ttf")
     font_path.write_bytes(data)
     mapping = cmap_of(data)
@@ -276,6 +293,9 @@ def label_page(path):
 
 
 def main():
+    if len(sys.argv) < 2:
+        print("用法: label_pages.py <页面.html...>", file=sys.stderr)
+        sys.exit(2)
     outputs = []
     for path in sys.argv[1:]:
         started = time.time()
@@ -284,6 +304,7 @@ def main():
             continue
         outputs.append(result)
         print(f"{Path(path).name}: {len(result['labels'])} 字形 {time.time()-started:.1f}s", flush=True)
+    PROBE.mkdir(parents=True, exist_ok=True)
     out = PROBE / "secretfont-labels-v3.json"
     out.write_text(json.dumps(outputs, ensure_ascii=False), encoding="utf-8")
     print("已写入", out)

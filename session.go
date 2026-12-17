@@ -29,7 +29,7 @@ type Cookie struct {
 	Expires  float64 `json:"expires"`
 }
 
-// DecodeSession 供服务内部其他适配器复用会话格式校验；不向客户端暴露。
+// DecodeSession 解析并校验序列化的平台会话材料。
 func DecodeSession(raw []byte) (Session, error) { return decodeSession(raw) }
 
 func decodeSession(raw []byte) (Session, error) {

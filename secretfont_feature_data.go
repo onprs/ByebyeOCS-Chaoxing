@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-// secretfont_features.bin.gz 由 server/tools/secretfont-features 从官方字体生成，
+// secretfont_features.bin.gz 由 tools/secretfont-features 从官方字体生成，
 // 只用于精确签名未收录时的形状兜底；维护步骤见 docs/development/secretfont-index.md。
 //
 //go:embed secretfont_features.bin.gz
