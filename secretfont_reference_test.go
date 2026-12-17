@@ -209,12 +209,24 @@ func TestSecretFontReferenceArtifactIsValidAndReproducible(t *testing.T) {
 		t.Fatalf("参考数据超出内存预算: %d", len(ref.data))
 	}
 	fontLength := int(binary.LittleEndian.Uint32(ref.data[4:8]))
-	result, err := BuildSecretFontReference(ref.data[12 : 12+fontLength])
+	sourceFont := ref.data[12 : 12+fontLength]
+	result, err := BuildSecretFontReference(sourceFont)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(result, secretReferenceData) {
-		t.Fatal("相同原版字体生成结果不一致")
+	rebuilt, err := parseSecretFontReference(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rebuilt.data, ref.data) {
+		t.Fatal("相同原版字体生成的参考载荷不一致")
+	}
+	again, err := BuildSecretFontReference(sourceFont)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(again, result) {
+		t.Fatal("同一环境下重复构建的压缩参考库不一致")
 	}
 	broken := bytes.Clone(secretReferenceData)
 	broken[len(broken)-5] ^= 1

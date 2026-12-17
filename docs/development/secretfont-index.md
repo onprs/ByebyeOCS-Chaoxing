@@ -25,7 +25,7 @@
 
 ## 3. 可复现重建参考库（维护环境）
 
-如需从上游固定版本字体重新生成并校验 `secretfont_reference.bin.gz`（构建输出与现有文件字节级一致），可在仓库根目录执行：
+如需从上游固定版本字体重新生成并校验 `secretfont_reference.bin.gz`（生成的 SFR2 载荷与内置参考库字节级一致），可在仓库根目录执行：
 
 ```bash
 mkdir -p .local/font-build
