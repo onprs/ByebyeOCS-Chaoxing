@@ -8,14 +8,18 @@
 - Python `3.12+`，在隔离虚拟环境中安装 `pillow` 与 `fonttools`
 - 使用打标脚本（`label_pages.py` / `label_pages_parallel.py`）时需本机具备思源黑体 / Noto Sans CJK SC 字库文件（默认路径 `/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc`，可通过环境变量 `CHAOXING_SECRETFONT_REF` 与 `CHAOXING_SECRETFONT_REF_INDEX` 覆盖）
 
-## Python 离线打标（维护环境）
+## Python 页面采样与离线打标（维护环境）
 
 ```bash
 # 1. 创建隔离虚拟环境并安装依赖（Windows 可改用 .local\probe\venv\Scripts\pip）
 python3 -m venv .local/probe/venv
 .local/probe/venv/bin/pip install pillow fonttools
 
-# 2. 对样本页面执行单进程或并行候选标签生成（结果输出至 .local/probe/secretfont-labels-v3.json）
+# 2. （可选）从本地维护数据库读取待采样测验章节并抓取页面样本到 .local/probe/pages/
+#    需配置仓库根私密 .env（参考 .env.example）与本地研究工具 .local/chaoxing-progress-research/
+.local/probe/venv/bin/python scripts/secretfont/fetch_pages.py
+
+# 3. 对样本页面执行单进程或并行候选标签生成（结果输出至 .local/probe/secretfont-labels-v3.json）
 .local/probe/venv/bin/python scripts/secretfont/label_pages.py .local/probe/pages/*.html
 .local/probe/venv/bin/python scripts/secretfont/label_pages_parallel.py 6 .local/probe/pages/*.html
 ```
