@@ -12,20 +12,20 @@
    - 将字形轮廓统一缩放至 `1000 units/em` 坐标系，以最大 `0.2` 单位的弦高误差将贝塞尔曲线自适应展开为折线点集，完整保留笔画位置、比例与基线。
    - 按轮廓闭合环数量与外包围盒分桶检索候选字，再对每条闭合轮廓执行不依赖排列顺序、起点位置、绕行方向及三/二次曲线转换差异的一对一双向边界距离核验（容差阈值为 `6 / 1000 em`）。
 4. **Unicode 17.0 部首等价归并与零猜测原则**：
-   - 利用 Unicode 17.0 `Equivalent_Unified_Ideograph` 属性（348 条映射，见 `secretfont_unicode.go`）及原版字体明确共享轮廓的部首注记，自动消解康熙部首与常用统一汉字同形异码造成的伪歧义；不同标点、大小写及全半角字符保留原值。
-   - 若多个语义不同的汉字同时落在容差范围内，仅在命中人工核对的历史精确签名兼容表（`secretfont_curated.txt` / `secretfont_index.txt`）时消歧；仍存在未解歧义或缺少匹配参考时直接报错中止，不按最近邻猜测题面。
+   - 利用 Unicode 17.0 `Equivalent_Unified_Ideograph` 属性（348 条映射，见 `internal/secretfont/secretfont_unicode.go`）及原版字体明确共享轮廓的部首注记，自动消解康熙部首与常用统一汉字同形异码造成的伪歧义；不同标点、大小写及全半角字符保留原值。
+   - 若多个语义不同的汉字同时落在容差范围内，仅在命中人工核对的历史精确签名兼容表（`internal/secretfont/secretfont_curated.txt` / `internal/secretfont/secretfont_index.txt`）时消歧；仍存在未解歧义或缺少匹配参考时直接报错中止，不按最近邻猜测题面。
 
 ## 2. 内置资产与运行缓存
 
-- **原版字体参考库**：根目录 `secretfont_reference.bin.gz`（SFR2 格式，压缩体积约 `14 MiB`），直接封装原版字体的完整 Unicode 轮廓目录。
+- **原版字体参考库**：`internal/secretfont/secretfont_reference.bin.gz`（SFR2 格式，压缩体积约 `14 MiB`），直接封装原版字体的完整 Unicode 轮廓目录。
 - **基准上游字体**：Adobe Source Han Sans **1.000**（固定提交 `f25136e6c310c99be8354d447b7e17404075415f`，源文件 `Normal/OTC/SourceHanSansSC-Normal.otf`，`SHA-256 = 36eb5329cfd4850e8b514b6a2184da169f319fc349b60f23462ab23a5b622d14`）。
-- **辅助资产**：`secretfont_features.bin.gz`（由 `tools/secretfont-features` 生成的形状兜底特征表）、`secretfont_curated.txt`（人工核对标签）、`secretfont_index.txt`（精确签名兼容索引）。
+- **辅助资产**：`internal/secretfont/secretfont_features.bin.gz`（由 `tools/secretfont-features` 生成的形状兜底特征表）、`internal/secretfont/secretfont_curated.txt`（人工核对标签）、`internal/secretfont/secretfont_index.txt`（精确签名兼容索引）。
 - **运行期内存控制**：参考索引在进程内单次延迟加载，跨页面共享最多 `4,096` 条以 `(unitsPerEm, 轮廓几何摘要)` 为键的解码结果缓存，并通过 `singleflight` 合并并发相同轮廓计算。
 - **开源许可归档**：Source Han Sans（Apache-2.0）与 Unicode 17.0（Unicode-3.0）许可声明随根目录 [NOTICE](../../NOTICE) 与 `licenses/` 一并分发。
 
 ## 3. 可复现重建参考库（维护环境）
 
-如需从上游固定版本字体重新生成并校验 `secretfont_reference.bin.gz`（生成的 SFR2 载荷与内置参考库字节级一致），可在仓库根目录执行：
+如需从上游固定版本字体重新生成并校验 `internal/secretfont/secretfont_reference.bin.gz`（生成的 SFR2 载荷与内置参考库字节级一致），可在仓库根目录执行：
 
 ```bash
 mkdir -p .local/font-build
@@ -36,7 +36,7 @@ curl --fail --location \
 go run ./tools/secretfont-reference \
   -font .local/font-build/SourceHanSansSC-Normal.otf \
   -sha256 36eb5329cfd4850e8b514b6a2184da169f319fc349b60f23462ab23a5b622d14 \
-  -out secretfont_reference.bin.gz
+  -out internal/secretfont/secretfont_reference.bin.gz
 
 go test -race ./...
 ```
@@ -46,7 +46,7 @@ go test -race ./...
 ```bash
 go run ./tools/secretfont-features \
   -font .local/font-build/reference.ttf \
-  -out secretfont_features.bin.gz
+  -out internal/secretfont/secretfont_features.bin.gz
 ```
 
 辅助页面字形采样打标、离线审计与历史兼容签名维护命令见 [scripts/secretfont/README.md](../../scripts/secretfont/README.md)。

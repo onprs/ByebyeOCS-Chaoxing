@@ -45,6 +45,6 @@ jobs:
       - name: 检查维护工具与字形脚本
         if: runner.os == 'Linux'
         run: |
-          go run ./tools/check-signatures testdata/secretfont-page.html secretfont_index.txt
+          go run ./tools/check-signatures testdata/secretfont-page.html internal/secretfont/secretfont_index.txt
           python3 -m py_compile scripts/secretfont/label_pages.py scripts/secretfont/label_pages_parallel.py
           python3 -c "import sys; sys.path.insert(0, 'scripts/secretfont'); import label_pages_parallel"

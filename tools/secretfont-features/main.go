@@ -1,6 +1,6 @@
 // 维护工具：从官方字体生成字形兜底特征表（FRB2）。
 //
-// 生成结果由根目录 secretfont_features.bin.gz 使用；
+// 生成结果由 internal/secretfont/secretfont_features.bin.gz 使用；
 // 运行时只读取，不参与请求路径的字体解析。
 package main
 

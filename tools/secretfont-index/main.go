@@ -1,6 +1,6 @@
 // 维护工具：根据页面字形标签生成字形签名索引。
 //
-// 输入是标签清单（页面字体与每个随机码点的候选字符），输出根目录 secretfont_index.txt。
+// 输入是标签清单（页面字体与每个随机码点的候选字符），输出 internal/secretfont/secretfont_index.txt。
 // 同一签名投票不一致的条目会被丢弃，避免把猜测写进运行时数据。
 package main
 
