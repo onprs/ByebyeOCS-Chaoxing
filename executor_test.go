@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -353,5 +354,88 @@ func TestHTTPExecutorAuthorizationCancellationAndLimits(t *testing.T) {
 		if _, err := NewHTTPExecutor(options); err == nil {
 			t.Fatal("无界执行预算被接受")
 		}
+	}
+}
+
+func TestHTTPExecutorReportsProgressDuringExecution(t *testing.T) {
+	f := newHTTPExecutionFixture(t)
+	var values []float64
+	f.request.ReportObservation = func(_ context.Context, observation Observation) error {
+		if observation.Fraction == nil || observation.Source != "chaoxing-http" {
+			t.Fatal("观察缺少进度与来源")
+		}
+		values = append(values, *observation.Fraction)
+		return nil
+	}
+	result, err := f.executor.Execute(context.Background(), f.request)
+	if err != nil || !result.Completed || len(values) < 2 || values[0] >= values[len(values)-1] || values[len(values)-1] != 1 || result.Media.Available {
+		t.Fatalf("执行中观察没有回传：%v/%+v/%v", values, result, err)
+	}
+}
+
+// 资源检查显式运行普通60秒请求序列，仅连接本测试创建的TLS协议夹具。
+func TestHTTPExecutorResourceScenario(t *testing.T) {
+	if os.Getenv("BYEBYEOCS_RUN_RESOURCE_TEST") != "1" {
+		t.Skip("资源检查需要显式启用，并在受限控制组中运行")
+	}
+	fixture := newHTTPExecutionFixture(t)
+	fixture.executor.options.now = time.Now
+	fixture.executor.options.wait = waitHTTPExecution
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	started := time.Now()
+	result, err := fixture.executor.Execute(ctx, fixture.request)
+	if err != nil || !result.Completed || result.Media.Available {
+		t.Fatalf("原生请求资源场景未完成: %v", err)
+	}
+	if time.Since(started) < time.Minute || len(fixture.reports) != 4 {
+		t.Fatal("资源检查未使用真实等待时间和完整普通请求序列")
+	}
+}
+
+func TestAudioUsesAudioProtocolAtNormalElapsedTime(t *testing.T) {
+	for _, platformType := range []string{"audio", "video"} {
+		t.Run(platformType, func(t *testing.T) {
+			f := newHTTPExecutionFixture(t)
+			f.request.TaskKind = "audio"
+			f.request.Task.CardIndex = 2
+			f.mutate = func(defaults, task map[string]any) {
+				task["type"] = platformType
+				task["property"] = map[string]any{"type": ".mp3"}
+			}
+			result, err := f.executor.Execute(context.Background(), f.request)
+			if err != nil || !result.Completed || result.Media.Available {
+				t.Fatalf("音频执行或证据错误: %+v / %v", result, err)
+			}
+			if len(f.reports) != 4 || f.reports[0].Get("playingTime") != "30" || f.reports[1].Get("playingTime") != "60" {
+				t.Fatal("音频没有按保存位置与实际经过时间执行")
+			}
+			for _, query := range f.reports {
+				if query.Get("dtype") != "Audio" {
+					t.Fatal("音频仍使用Video协议")
+				}
+			}
+		})
+	}
+}
+
+func TestMediaTitleContainingVerificationWordsDoesNotBlockExecution(t *testing.T) {
+	f := newHTTPExecutionFixture(t)
+	f.mutate = func(defaults, task map[string]any) {
+		task["name"] = "请输入验证码与登录权限的案例分析"
+	}
+	result, err := f.executor.Execute(context.Background(), f.request)
+	if err != nil || !result.Completed {
+		t.Fatalf("课程标题被误判成平台验证要求: %+v / %v", result, err)
+	}
+}
+
+func TestUnsupportedTaskDoesNotIssueRequests(t *testing.T) {
+	f := newHTTPExecutionFixture(t)
+	f.request.TaskKind = "other"
+	_, err := f.executor.Execute(context.Background(), f.request)
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Class != FailureCapabilityMissing || f.requests != 0 {
+		t.Fatalf("未支持类型发出了执行请求: %v / %d", err, f.requests)
 	}
 }
