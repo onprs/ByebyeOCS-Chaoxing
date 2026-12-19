@@ -45,25 +45,66 @@ jobs:
       - name: 单元测试（Linux 含竞态检测）
         if: runner.os == 'Linux'
         run: |
-          go test -race ./...
-          go test -tags secretfont_external ./...
+          go test -race -count=1 ./...
+          go test -tags secretfont_external -count=1 ./...
       - name: 单元测试（Windows）
         if: runner.os == 'Windows'
         run: |
-          go test ./...
-          go test -tags secretfont_external ./...
+          go test -count=1 ./...
+          go test -tags secretfont_external -count=1 ./...
       - name: 构建跨语言薄壳与维护工具
         run: |
           go build ./cmd/... ./tools/...
-      - name: Android 交叉编译与 C-ABI 共享库验证（Linux）
+      - name: Android 交叉编译、构建脚本与 C-ABI 产物验证（Linux）
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags secretfont_external . ./protocol ./secretfont ./bridge ./mobile
-          CGO_ENABLED=1 go build -buildmode=c-shared -tags secretfont_external -o /tmp/libchaoxing.so ./cabi
-          test -f /tmp/libchaoxing.so && test -f /tmp/libchaoxing.h
-      - name: 检查维护工具与字形脚本
+          bash -n scripts/build/android.sh scripts/build/ios.sh scripts/build/cabi.sh
+          REPO="$PWD"
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+          (cd "$TMP_OUT" && SECRETFONT_EXTERNAL=1 "$REPO/scripts/build/cabi.sh" ./rel_out)
+          for f in libchaoxing.so libchaoxing.h bridge-v1.schema.json secretfont_reference.bin.gz; do
+            test -f "$TMP_OUT/rel_out/$f"
+          done
+          test ! -e "$REPO/rel_out"
+          ! grep -qE 'static inline|cabi_call_|chaoxing_call_' "$TMP_OUT/rel_out/libchaoxing.h"
+          grep -q 'chaoxing_cstr\*' "$TMP_OUT/rel_out/libchaoxing.h"
+      - name: 安装 MinGW-w64 并验证 Windows C-ABI 构建脚本
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+      - name: 执行 scripts/build/cabi.ps1 验证 chaoxing.dll 与 chaoxing.h（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          $OutDir = Join-Path $env:RUNNER_TEMP "cabi-win-out"
+          .\scripts\build\cabi.ps1 -OutDir $OutDir -ExternalSecretFont
+          foreach ($f in @("chaoxing.dll", "chaoxing.h", "bridge-v1.schema.json", "secretfont_reference.bin.gz")) {
+            if (-not (Test-Path (Join-Path $OutDir $f))) {
+              throw "缺少预期产物: $f"
+            }
+          }
+          $header = Get-Content (Join-Path $OutDir "chaoxing.h") -Raw
+          if ($header -match "static inline|cabi_call_|chaoxing_call_") {
+            throw "chaoxing.h 泄漏了内部实现符号"
+          }
+          if ($header -notmatch "chaoxing_cstr\*") {
+            throw "chaoxing.h 缺少 chaoxing_cstr* 声明"
+          }
+      - name: 检查维护工具、OpenAPI 契约与字形脚本
         if: runner.os == 'Linux'
         run: |
           go run ./tools/check-signatures testdata/secretfont-page.html internal/secretfont/secretfont_index.txt
           python3 -m py_compile scripts/secretfont/label_pages.py scripts/secretfont/label_pages_parallel.py
           python3 -c "import sys; sys.path.insert(0, 'scripts/secretfont'); import label_pages_parallel"
+          if python3 -c "import yaml" 2>/dev/null; then
+            python3 -c "import yaml; doc = yaml.safe_load(open('schema/openapi-v1.yaml')); assert doc['openapi'] == '3.1.0' and len(doc['paths']) == 9"
+          else
+            ruby -ryaml -e 'doc = YAML.load_file("schema/openapi-v1.yaml"); raise "invalid openapi" unless doc["openapi"] == "3.1.0" && doc["paths"].size == 9'
+          fi

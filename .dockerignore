@@ -1,0 +1,16 @@
+.git/
+.local/
+.env
+.env.*
+AGENTS.md
+build/
+dist/
+chaoxing-bridge
+*.exe
+*.out
+*.test
+coverage.txt
+__pycache__/
+*.py[cod]
+venv/
+.venv/
