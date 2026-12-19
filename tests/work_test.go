@@ -18,6 +18,7 @@ import (
 
 	chaoxing "github.com/onprs/ByebyeOCS-Chaoxing"
 	"github.com/onprs/ByebyeOCS-Chaoxing/chaoxingtest"
+	"github.com/onprs/ByebyeOCS-Chaoxing/protocol"
 )
 
 func TestWorkAnswerLabelAndTextMustAgree(t *testing.T) {
@@ -120,7 +121,7 @@ func TestMapWorkAnswersRejectAmbiguityAndMissingAnswers(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := chaoxing.MapWorkAnswer(chaoxing.WorkQuestion{ID: "question-1", Type: tc.kind, Options: options, Blanks: tc.blanks}, tc.answer)
-			var failure *chaoxing.Failure
+			var failure *chaoxing.Error
 			if !errors.As(err, &failure) {
 				t.Fatalf("错误答案没有分类停止: %v", err)
 			}
@@ -187,8 +188,8 @@ func TestWorkClosedBannerOverridesRemainingAnswerControls(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			f := newWorkFixture(t)
 			f.pageHTML = strings.Replace(f.pageHTML, "</body>", test.notice+"</body>", 1)
-			_, err := f.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
-			var failure *chaoxing.Failure
+			_, err := f.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
+			var failure *chaoxing.Error
 			if test.closed {
 				if !errors.As(err, &failure) || failure.Class != chaoxing.FailurePlatformClosed {
 					t.Fatalf("关闭状态未阻止取答案：%v", err)
@@ -200,7 +201,7 @@ func TestWorkClosedBannerOverridesRemainingAnswerControls(t *testing.T) {
 	}
 	f := newWorkFixture(t)
 	f.pageHTML = strings.ReplaceAll(f.pageHTML, "题干", "解释已截止不能作答的案例")
-	if _, err := f.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef()); err != nil {
+	if _, err := f.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()}); err != nil {
 		t.Fatalf("题目文字误判关闭：%v", err)
 	}
 }
@@ -209,8 +210,8 @@ func TestWorkQuestionTextDoesNotActAsPlatformChallenge(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = strings.ReplaceAll(fixture.pageHTML, "题干", "解释验证码、登录失效与访问权限的关系")
 	fixture.pageHTML = strings.Replace(fixture.pageHTML, "</body>", `<p>请说明验证码的用途。</p><div style="display: none"><input name="captcha" type="text"></div></body>`, 1)
-	sheet, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
-	if err != nil || len(sheet.Questions) != 5 || sheet.Submitted {
+	res, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
+	if err != nil || len(res.Sheet.Questions) != 5 || res.Sheet.Submitted {
 		t.Fatal("普通题目文字或隐藏控件被误判为平台验证", err)
 	}
 }
@@ -227,7 +228,7 @@ func TestWorkVisibleChallengeAndErrorControlsStop(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			fixture := newWorkFixture(t)
 			fixture.pageHTML = strings.Replace(fixture.pageHTML, "</body>", scenario.control+"</body>", 1)
-			_, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+			_, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 			requireWorkFailure(t, err, scenario.class)
 			if fixture.postCount != 0 {
 				t.Fatal("平台验证期间仍提交答案")
@@ -247,13 +248,17 @@ func TestWorkSubmissionRiskFieldsTakePriorityOverSuccessFlag(t *testing.T) {
 		t.Run(string(scenario.class), func(t *testing.T) {
 			fixture := newWorkFixture(t)
 			fixture.submitBody = scenario.body
-			platform := fixture.platform(t)
-			session := encodeTestSession(t)
-			sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+			client := fixture.client(t)
+			session := testSession()
+			readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+			_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+				Task:        workTaskRef(),
+				Fingerprint: readRes.Sheet.Fingerprint,
+				Answers:     workAnswers(),
+			})
 			requireWorkFailure(t, err, scenario.class)
 			if fixture.postCount != 1 {
 				t.Fatal("风险响应触发重复 POST", fixture.postCount)
@@ -309,9 +314,11 @@ func TestReadAndSubmitCompositeListeningAndReadingWork(t *testing.T) {
 	defer srv.Close()
 	serverURL = srv.URL
 
-	opts := chaoxing.Options{
-		ReadOnlyEnabled: true,
-		RequestInterval: 50 * time.Millisecond,
+	httpClient := &http.Client{Transport: srv.Client().Transport, Timeout: 3 * time.Second}
+	client, err := chaoxingtest.NewClientWithHTTPClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true, AllowSubmitWork: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}, TimeoutMs: 3000},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 50},
 		Endpoints: chaoxing.Endpoints{
 			CourseList: srv.URL + "/courselist",
 			Catalog:    srv.URL + "/catalog",
@@ -319,27 +326,26 @@ func TestReadAndSubmitCompositeListeningAndReadingWork(t *testing.T) {
 			Work:       srv.URL + "/work",
 			WorkSubmit: srv.URL + "/submit",
 		},
-	}
-	opts.AllowedHosts = []string{"127.0.0.1"}
-	opts.Timeout = 3 * time.Second
-	platform, err := chaoxingtest.NewPlatform(t, opts, tlsClientFactory(srv, 3*time.Second))
+	}, httpClient)
 	if err != nil {
-		t.Fatalf("创建平台实例失败: %v", err)
+		t.Fatalf("创建客户端实例失败: %v", err)
+	}
+	defer client.Close()
+
+	session := testSession()
+	ref := chaoxing.TaskRef{
+		Course:      chaoxing.CourseRef{CourseID: workCourseID, ClassID: workClassID, CPI: workCPI},
+		ChapterID:   workChapterID,
+		CardIndex:   0,
+		ObjectID:    workObjectID,
+		TaskPointID: workJobID,
 	}
 
-	sessionBytes := encodeTestSession(t)
-	ref := chaoxing.PlatformTaskRef{
-		Course:            chaoxing.PlatformCourseRef{ExternalCourseID: workCourseID, ExternalClassID: workClassID, CPI: workCPI},
-		ChapterExternalID: workChapterID,
-		CardIndex:         0,
-		ObjectID:          workObjectID,
-		TaskPointID:       workJobID,
-	}
-
-	sheet, err := platform.ReadWork(context.Background(), sessionBytes, ref)
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: ref})
 	if err != nil {
 		t.Fatalf("读取复合听力与阅读试卷失败: %v", err)
 	}
+	sheet := readRes.Sheet
 	if len(sheet.Questions) != 4 {
 		t.Fatalf("应拆分为 4 道小题（2 道听力 + 2 道阅读填空/判断），实际: %d", len(sheet.Questions))
 	}
@@ -367,9 +373,13 @@ func TestReadAndSubmitCompositeListeningAndReadingWork(t *testing.T) {
 		{QuestionID: "404764360child-uuid-3", Values: []string{"minor"}},
 		{QuestionID: "404764360child-uuid-4", Values: []string{"false"}},
 	}
-	sub, err := platform.SubmitWork(context.Background(), sessionBytes, ref, sheet.Fingerprint, answers, nil)
-	if err != nil || !sub.Accepted {
-		t.Fatalf("提交复合试卷失败: sub=%+v err=%v", sub, err)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        ref,
+		Fingerprint: sheet.Fingerprint,
+		Answers:     answers,
+	})
+	if err != nil || !subRes.Submission.Accepted {
+		t.Fatalf("提交复合试卷失败: sub=%+v err=%v", subRes, err)
 	}
 
 	mu.Lock()
@@ -482,12 +492,13 @@ func compositeListeningAndReadingHTML() string {
 
 func TestWorkReadAndSubmitProtocol(t *testing.T) {
 	fixture := newWorkFixture(t)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sheet := readRes.Sheet
 	if sheet.Submitted || sheet.Fingerprint == "" || len(sheet.Questions) != 5 {
 		t.Fatalf("试卷结构错误: %+v", sheet)
 	}
@@ -519,18 +530,23 @@ func TestWorkReadAndSubmitProtocol(t *testing.T) {
 		t.Fatalf("题目图片内容不一致")
 	}
 
-	second, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	secondRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Fingerprint != sheet.Fingerprint {
-		t.Fatalf("动态 CSRF 改变了试卷指纹: %s != %s", second.Fingerprint, sheet.Fingerprint)
+	if secondRes.Sheet.Fingerprint != sheet.Fingerprint {
+		t.Fatalf("动态 CSRF 改变了试卷指纹: %s != %s", secondRes.Sheet.Fingerprint, sheet.Fingerprint)
 	}
 
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	submission := subRes.Submission
 	if !submission.Accepted || submission.AlreadySubmitted {
 		t.Fatalf("提交结果错误: %+v", submission)
 	}
@@ -578,16 +594,20 @@ func TestWorkReadAndSubmitProtocol(t *testing.T) {
 
 func TestWorkSubmitRejectsChangedAttempt(t *testing.T) {
 	fixture := newWorkFixture(t)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	fixture.mu.Lock()
 	fixture.pageHTML = strings.Replace(fixture.pageHTML, `name="workAnswerId" value="90001"`, `name="workAnswerId" value="90002"`, 1)
 	fixture.mu.Unlock()
-	_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+	_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
 	requireWorkFailure(t, err, chaoxing.FailurePermanent)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -599,9 +619,9 @@ func TestWorkSubmitRejectsChangedAttempt(t *testing.T) {
 func TestWorkBeforePostCallback(t *testing.T) {
 	t.Run("拒绝时不发送", func(t *testing.T) {
 		fixture := newWorkFixture(t)
-		platform := fixture.platform(t)
-		session := encodeTestSession(t)
-		sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+		client := fixture.client(t)
+		session := testSession()
+		readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -618,9 +638,14 @@ func TestWorkBeforePostCallback(t *testing.T) {
 			callbackImageGets = fixture.imageGetCount
 			callbackPostCount = fixture.postCount
 			fixture.mu.Unlock()
-			return chaoxing.Fail(chaoxing.FailureStopped, "协调器状态检查拒绝提交")
+			return chaoxing.Fail(chaoxing.FailureStopped, protocol.CodeStopped, "协调器状态检查拒绝提交")
 		}
-		_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), beforePost)
+		_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+			Task:        workTaskRef(),
+			Fingerprint: readRes.Sheet.Fingerprint,
+			Answers:     workAnswers(),
+			BeforePost:  beforePost,
+		})
 		requireWorkFailure(t, err, chaoxing.FailureStopped)
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
@@ -635,20 +660,24 @@ func TestWorkBeforePostCallback(t *testing.T) {
 
 	t.Run("允许时只调用一次", func(t *testing.T) {
 		fixture := newWorkFixture(t)
-		platform := fixture.platform(t)
-		session := encodeTestSession(t)
-		sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+		client := fixture.client(t)
+		session := testSession()
+		readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		calls := 0
-		submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(),
-			func(context.Context) error { calls++; return nil })
+		subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+			Task:        workTaskRef(),
+			Fingerprint: readRes.Sheet.Fingerprint,
+			Answers:     workAnswers(),
+			BeforePost:  func(context.Context) error { calls++; return nil },
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !submission.Accepted || calls != 1 {
-			t.Fatalf("回调次数或提交结果错误: %+v calls=%d", submission, calls)
+		if !subRes.Submission.Accepted || calls != 1 {
+			t.Fatalf("回调次数或提交结果错误: %+v calls=%d", subRes.Submission, calls)
 		}
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
@@ -659,9 +688,9 @@ func TestWorkBeforePostCallback(t *testing.T) {
 
 	t.Run("图片变化不调用回调", func(t *testing.T) {
 		fixture := newWorkFixture(t)
-		platform := fixture.platform(t)
-		session := encodeTestSession(t)
-		sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+		client := fixture.client(t)
+		session := testSession()
+		readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -669,8 +698,12 @@ func TestWorkBeforePostCallback(t *testing.T) {
 		fixture.image1 = workTestPNG(t, 4, 4)
 		fixture.mu.Unlock()
 		calls := 0
-		_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(),
-			func(context.Context) error { calls++; return nil })
+		_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+			Task:        workTaskRef(),
+			Fingerprint: readRes.Sheet.Fingerprint,
+			Answers:     workAnswers(),
+			BeforePost:  func(context.Context) error { calls++; return nil },
+		})
 		requireWorkFailure(t, err, chaoxing.FailurePermanent)
 		fixture.mu.Lock()
 		defer fixture.mu.Unlock()
@@ -682,9 +715,9 @@ func TestWorkBeforePostCallback(t *testing.T) {
 
 func TestWorkSubmitRejectsChangedPaper(t *testing.T) {
 	fixture := newWorkFixture(t)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +725,11 @@ func TestWorkSubmitRejectsChangedPaper(t *testing.T) {
 	fixture.pageHTML = strings.Replace(fixture.pageHTML, "<div class=\"answer_p\">甲</div>",
 		"<div class=\"answer_p\">新甲</div>", 1)
 	fixture.mu.Unlock()
-	_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+	_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
 	requireWorkFailure(t, err, chaoxing.FailurePermanent)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -716,13 +753,17 @@ func TestWorkSubmitRejectsInvalidAnswers(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			fixture := newWorkFixture(t)
-			platform := fixture.platform(t)
-			session := encodeTestSession(t)
-			sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+			client := fixture.client(t)
+			session := testSession()
+			readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, testCase.answers, nil)
+			_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+				Task:        workTaskRef(),
+				Fingerprint: readRes.Sheet.Fingerprint,
+				Answers:     testCase.answers,
+			})
 			requireWorkFailure(t, err, chaoxing.FailurePermanent)
 			fixture.mu.Lock()
 			defer fixture.mu.Unlock()
@@ -747,22 +788,26 @@ func TestWorkAlreadySubmittedDoesNotPost(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = `<html><body><div class="TiMu singleQuesId" data="110001"><div class="Zy_TItle">1. 题目</div></div>
 		<div>本次成绩 100 分</div><div>我的答案 A</div><div>正确答案 A</div></body></html>`
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sheet := readRes.Sheet
 	if !sheet.Submitted || sheet.Fingerprint == "" {
 		t.Fatalf("已提交页面未识别: %+v", sheet)
 	}
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint,
-		[]chaoxing.WorkAnswer{{QuestionID: "110001", Values: []string{"A"}}}, nil)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: sheet.Fingerprint,
+		Answers:     []chaoxing.WorkAnswer{{QuestionID: "110001", Values: []string{"A"}}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !submission.AlreadySubmitted || submission.Accepted {
-		t.Fatalf("已提交结果错误: %+v", submission)
+	if !subRes.Submission.AlreadySubmitted || subRes.Submission.Accepted {
+		t.Fatalf("已提交结果错误: %+v", subRes.Submission)
 	}
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -800,8 +845,8 @@ func TestWorkPageFailures(t *testing.T) {
 				fixture.pageHTML = testCase.page
 			}
 			fixture.getStatus = testCase.status
-			platform := fixture.platform(t)
-			_, err := platform.ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+			client := fixture.client(t)
+			_, err := client.ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 			requireWorkFailure(t, err, testCase.class)
 			fixture.mu.Lock()
 			defer fixture.mu.Unlock()
@@ -850,9 +895,9 @@ func TestWorkSubmitResponseClassification(t *testing.T) {
 			if testCase.timeout > 0 {
 				fixture.clientTimeout = testCase.timeout
 			}
-			platform := fixture.platform(t)
-			session := encodeTestSession(t)
-			sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+			client := fixture.client(t)
+			session := testSession()
+			readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -862,13 +907,17 @@ func TestWorkSubmitResponseClassification(t *testing.T) {
 			fixture.submitBody = testCase.body
 			fixture.submitDelay = testCase.delay
 			fixture.mu.Unlock()
-			submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+			subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+				Task:        workTaskRef(),
+				Fingerprint: readRes.Sheet.Fingerprint,
+				Answers:     workAnswers(),
+			})
 			if testCase.failureNil {
 				if err != nil {
 					t.Fatalf("提交不应失败: %v", err)
 				}
-				if submission.Accepted != testCase.accepted || submission.AlreadySubmitted != testCase.already {
-					t.Fatalf("提交结果错误: %+v", submission)
+				if subRes.Submission.Accepted != testCase.accepted || subRes.Submission.AlreadySubmitted != testCase.already {
+					t.Fatalf("提交结果错误: %+v", subRes.Submission)
 				}
 			} else {
 				requireWorkFailure(t, err, testCase.class)
@@ -885,29 +934,33 @@ func TestWorkSubmitResponseClassification(t *testing.T) {
 func TestWorkImageLimits(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = strings.Replace(fixture.pageHTML, "/img/1.png", "/img/large.png", 1)
-	platform := fixture.platform(t)
-	_, err := platform.ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+	client := fixture.client(t)
+	_, err := client.ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	requireWorkFailure(t, err, chaoxing.FailureCapabilityMissing)
 
 	fixture2 := newWorkFixture(t)
 	fixture2.pageHTML = strings.Replace(fixture2.pageHTML, "/img/1.png", "https://evil.example/x.png", 1)
-	platform2 := fixture2.platform(t)
-	_, err = platform2.ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+	client2 := fixture2.client(t)
+	_, err = client2.ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	requireWorkFailure(t, err, chaoxing.FailureCapabilityMissing)
 }
 
 func TestWorkImageContentFingerprint(t *testing.T) {
 	fixture := newWorkFixture(t)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	fixture.mu.Lock()
 	fixture.image1 = workTestPNG(t, 4, 4)
 	fixture.mu.Unlock()
-	_, err = platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
+	_, err = client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
 	requireWorkFailure(t, err, chaoxing.FailurePermanent)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -919,18 +972,18 @@ func TestWorkImageContentFingerprint(t *testing.T) {
 func TestWorkSignedImageURLKeepsFingerprint(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = strings.ReplaceAll(fixture.pageHTML, "/img/1.png", "/img/1.png?token=__CSRF__")
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	first, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	first, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	second, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Fingerprint != second.Fingerprint {
-		t.Fatalf("短期图片地址变化改变了内容指纹: %s != %s", first.Fingerprint, second.Fingerprint)
+	if first.Sheet.Fingerprint != second.Sheet.Fingerprint {
+		t.Fatalf("短期图片地址变化改变了内容指纹: %s != %s", first.Sheet.Fingerprint, second.Sheet.Fingerprint)
 	}
 }
 
@@ -968,33 +1021,37 @@ func TestWorkDisabledAnswerControlsAreAlreadySubmitted(t *testing.T) {
 	markers := `<div>本次成绩 100 分</div><div>我的答案 A</div><div>正确答案 A</div>`
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = workSingleChoiceHTML("", markers)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	answerable, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	answerable, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answerable.Submitted || len(answerable.Questions) != 1 {
-		t.Fatalf("可作答页面被误判: %+v", answerable)
+	if answerable.Sheet.Submitted || len(answerable.Sheet.Questions) != 1 {
+		t.Fatalf("可作答页面被误判: %+v", answerable.Sheet)
 	}
 
 	disabled := newWorkFixture(t)
 	disabled.pageHTML = workSingleChoiceHTML(` disabled`, markers)
-	disabledPlatform := disabled.platform(t)
-	sheet, err := disabledPlatform.ReadWork(context.Background(), session, workTaskRef())
+	disabledClient := disabled.client(t)
+	readRes, err := disabledClient.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sheet := readRes.Sheet
 	if !sheet.Submitted || len(sheet.Questions) != 0 {
 		t.Fatalf("disabled 结果页被当作可作答: %+v", sheet)
 	}
-	submission, err := disabledPlatform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint,
-		[]chaoxing.WorkAnswer{{QuestionID: "110001", Values: []string{"A"}}}, nil)
+	subRes, err := disabledClient.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: sheet.Fingerprint,
+		Answers:     []chaoxing.WorkAnswer{{QuestionID: "110001", Values: []string{"A"}}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !submission.AlreadySubmitted || submission.Accepted {
-		t.Fatalf("disabled 结果页提交结果错误: %+v", submission)
+	if !subRes.Submission.AlreadySubmitted || subRes.Submission.Accepted {
+		t.Fatalf("disabled 结果页提交结果错误: %+v", subRes.Submission)
 	}
 	disabled.mu.Lock()
 	defer disabled.mu.Unlock()
@@ -1007,7 +1064,7 @@ func TestWorkDisabledAnswerControlsAreAlreadySubmitted(t *testing.T) {
 func TestWorkDisabledControlsWithoutResultMarkersStop(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = workSingleChoiceHTML(` disabled readonly`, `<div>作业说明</div>`)
-	_, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+	_, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	requireWorkFailure(t, err, chaoxing.FailureCapabilityMissing)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1021,7 +1078,7 @@ func TestWorkVerificationControlWithoutQuestionText(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = `<html><body><div id="captchaContainer"><input name="verifyCode" type="text"></div>
 	<p>请按提示完成校验后继续。</p></body></html>`
-	_, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+	_, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	requireWorkFailure(t, err, chaoxing.FailureVerificationNeeded)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1041,18 +1098,22 @@ func TestWorkCompletionUsesPageBlankFields(t *testing.T) {
 		`<div class="Answer"><textarea id="answerEditor1100042" name="answerEditor1100042"></textarea></div>`)
 	fixture.pageHTML = strings.Replace(fixture.pageHTML,
 		`<input type="hidden" name="tiankongsize110004" value="2">`, ``, 1)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sheet.Questions[3].Blanks != 2 {
-		t.Fatalf("富文本空位数量错误: %+v", sheet.Questions[3])
+	if readRes.Sheet.Questions[3].Blanks != 2 {
+		t.Fatalf("富文本空位数量错误: %+v", readRes.Sheet.Questions[3])
 	}
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
-	if err != nil || !submission.Accepted {
-		t.Fatalf("提交结果错误: %+v %v", submission, err)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
+	if err != nil || !subRes.Submission.Accepted {
+		t.Fatalf("提交结果错误: %+v %v", subRes, err)
 	}
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1070,11 +1131,11 @@ func TestWorkCompletionUsesPageBlankFields(t *testing.T) {
 // 章节测验所在卡片按任务记录页码读取，不能用固定的 num=0 掩盖同章后续卡片。
 func TestWorkReadsTaskCardIndex(t *testing.T) {
 	fixture := newWorkFixture(t)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
+	client := fixture.client(t)
+	session := testSession()
 	task := workTaskRef()
 	task.CardIndex = 2
-	if _, err := platform.ReadWork(context.Background(), session, task); err != nil {
+	if _, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: task}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.mu.Lock()
@@ -1085,7 +1146,7 @@ func TestWorkReadsTaskCardIndex(t *testing.T) {
 	}
 
 	defaultFixture := newWorkFixture(t)
-	if _, err := defaultFixture.platform(t).ReadWork(context.Background(), session, workTaskRef()); err != nil {
+	if _, err := defaultFixture.client(t).ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()}); err != nil {
 		t.Fatal(err)
 	}
 	defaultFixture.mu.Lock()
@@ -1100,7 +1161,7 @@ func TestWorkRejectsInvalidCardIndex(t *testing.T) {
 	fixture := newWorkFixture(t)
 	task := workTaskRef()
 	task.CardIndex = -1
-	_, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), task)
+	_, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: task})
 	requireWorkFailure(t, err, chaoxing.FailureInvalidTask)
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1118,18 +1179,22 @@ func TestWorkCompletionRepeatedBlankFieldSubmitsBothValues(t *testing.T) {
 	fixture.pageHTML = strings.ReplaceAll(fixture.pageHTML,
 		`<div class="Answer"><input type="text" name="answer1100042" value=""></div>`,
 		`<div class="Answer"><input type="text" name="answer110004" class="blankInp2" value=""></div>`)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sheet.Questions[3].Blanks != 2 {
-		t.Fatalf("重复字段空位数量错误: %+v", sheet.Questions[3])
+	if readRes.Sheet.Questions[3].Blanks != 2 {
+		t.Fatalf("重复字段空位数量错误: %+v", readRes.Sheet.Questions[3])
 	}
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
-	if err != nil || !submission.Accepted {
-		t.Fatalf("提交结果错误: %+v %v", submission, err)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
+	if err != nil || !subRes.Submission.Accepted {
+		t.Fatalf("提交结果错误: %+v %v", subRes, err)
 	}
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1148,12 +1213,12 @@ func TestWorkIgnoresQuestionContainersOutsideForm(t *testing.T) {
 		<div class="Zy_TItle">题目导航摘要</div></div></div>`
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = workSingleChoiceHTML("", decoy)
-	sheet, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+	readRes, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sheet.Questions) != 1 || sheet.Questions[0].ID != "110001" {
-		t.Fatalf("表单外容器进入试卷: %+v", sheet.Questions)
+	if len(readRes.Sheet.Questions) != 1 || readRes.Sheet.Questions[0].ID != "110001" {
+		t.Fatalf("表单外容器进入试卷: %+v", readRes.Sheet.Questions)
 	}
 }
 
@@ -1162,13 +1227,17 @@ func TestWorkSubmitDropsSavedDraftAnswers(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = strings.Replace(fixture.pageHTML, `<li class="clearfix"><input type="radio" name="answer110001" value="B">`,
 		`<input type="hidden" name="answer110001" value="B"><li class="clearfix"><input type="radio" name="answer110001" value="B" checked>`, 1)
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil); err != nil {
+	if _, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.mu.Lock()
@@ -1216,12 +1285,13 @@ func TestWorkSubjectiveTypeCodesKeepPlatformAnswerType(t *testing.T) {
 			workSubjectiveQuestion("100005", "5", "[名词解释]", `<textarea id="answerEditor100005" name="answerEditor100005"></textarea>`) +
 			workSubjectiveQuestion("100006", "6", "[论述题]", `<textarea name="answer100006"></textarea>`) +
 			workSubjectiveQuestion("100007", "7", "[计算题]", `<textarea name="answer100007"></textarea>`))
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sheet := readRes.Sheet
 	if len(sheet.Questions) != 4 {
 		t.Fatalf("主观题数量错误: %+v", sheet.Questions)
 	}
@@ -1239,9 +1309,13 @@ func TestWorkSubjectiveTypeCodesKeepPlatformAnswerType(t *testing.T) {
 		{QuestionID: "100006", Values: []string{"论述原文"}},
 		{QuestionID: "100007", Values: []string{"计算过程"}},
 	}
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, answers, nil)
-	if err != nil || !submission.Accepted {
-		t.Fatalf("提交结果错误: %+v %v", submission, err)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: sheet.Fingerprint,
+		Answers:     answers,
+	})
+	if err != nil || !subRes.Submission.Accepted {
+		t.Fatalf("提交结果错误: %+v %v", subRes, err)
 	}
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1312,12 +1386,12 @@ func TestWorkSubjectiveRequiresRealTextField(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			fixture := newWorkFixture(t)
 			fixture.pageHTML = testCase.page
-			_, err := fixture.platform(t).ReadWork(context.Background(), encodeTestSession(t), workTaskRef())
+			_, err := fixture.client(t).ReadWork(context.Background(), testSession(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 			failure := requireWorkFailure(t, err, chaoxing.FailureCapabilityMissing)
-			if failure.Detail == "" || !strings.Contains(failure.Detail, testCase.keyword) {
+			if failure.Message == "" || !strings.Contains(failure.Message, testCase.keyword) {
 				t.Fatalf("失败原因不是结构判定: %v", err)
 			}
-			if strings.Contains(failure.Detail, "暂不支持") {
+			if strings.Contains(failure.Message, "暂不支持") {
 				t.Fatalf("主观题仍被当作不支持的题型: %v", err)
 			}
 		})
@@ -1329,16 +1403,19 @@ func TestWorkShortanswerUsesEditorField(t *testing.T) {
 	fixture := newWorkFixture(t)
 	fixture.pageHTML = workPageWithQuestions(
 		workSubjectiveQuestion("110005", "4", "[简答题]", `<textarea id="answerEditor110005" name="answerEditor110005"></textarea>`))
-	platform := fixture.platform(t)
-	session := encodeTestSession(t)
-	sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+	client := fixture.client(t)
+	session := testSession()
+	readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint,
-		[]chaoxing.WorkAnswer{{QuestionID: "110005", Values: []string{"编辑器中立答案"}}}, nil)
-	if err != nil || !submission.Accepted {
-		t.Fatalf("提交结果错误: %+v %v", submission, err)
+	subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     []chaoxing.WorkAnswer{{QuestionID: "110005", Values: []string{"编辑器中立答案"}}},
+	})
+	if err != nil || !subRes.Submission.Accepted {
+		t.Fatalf("提交结果错误: %+v %v", subRes, err)
 	}
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
@@ -1366,19 +1443,23 @@ func TestWorkSubjectiveOptionalUploadAllowsTextAnswer(t *testing.T) {
 			fixture := newWorkFixture(t)
 			fixture.pageHTML = workPageWithQuestions(
 				workSubjectiveQuestion(id, testCase.code, testCase.label, testCase.field))
-			platform := fixture.platform(t)
-			session := encodeTestSession(t)
-			sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+			client := fixture.client(t)
+			session := testSession()
+			readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 			if err != nil {
 				t.Fatal(err)
 			}
+			sheet := readRes.Sheet
 			if len(sheet.Questions) != 1 || sheet.Questions[0].Type != "shortanswer" {
 				t.Fatalf("可选附件主观题读取错误: %+v", sheet.Questions)
 			}
-			submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint,
-				[]chaoxing.WorkAnswer{{QuestionID: id, Values: []string{"文字答案"}}}, nil)
-			if err != nil || !submission.Accepted {
-				t.Fatalf("提交结果错误: %+v %v", submission, err)
+			subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+				Task:        workTaskRef(),
+				Fingerprint: sheet.Fingerprint,
+				Answers:     []chaoxing.WorkAnswer{{QuestionID: id, Values: []string{"文字答案"}}},
+			})
+			if err != nil || !subRes.Submission.Accepted {
+				t.Fatalf("提交结果错误: %+v %v", subRes, err)
 			}
 			fixture.mu.Lock()
 			defer fixture.mu.Unlock()
@@ -1415,18 +1496,22 @@ func TestWorkSessionCookieSurvivesReadAndSubmit(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			fixture := newWorkFixture(t)
 			fixture.pageHTML = testCase.page()
-			platform := fixture.platform(t)
-			session := encodeTestSession(t)
-			sheet, err := platform.ReadWork(context.Background(), session, workTaskRef())
+			client := fixture.client(t)
+			session := testSession()
+			readRes, err := client.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(sheet.Questions) != 5 || sheet.Fingerprint == "" {
-				t.Fatalf("试卷读取错误: %+v", sheet)
+			if len(readRes.Sheet.Questions) != 5 || readRes.Sheet.Fingerprint == "" {
+				t.Fatalf("试卷读取错误: %+v", readRes.Sheet)
 			}
-			submission, err := platform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
-			if err != nil || !submission.Accepted {
-				t.Fatalf("提交结果错误: %+v %v", submission, err)
+			subRes, err := client.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+				Task:        workTaskRef(),
+				Fingerprint: readRes.Sheet.Fingerprint,
+				Answers:     workAnswers(),
+			})
+			if err != nil || !subRes.Submission.Accepted {
+				t.Fatalf("提交结果错误: %+v %v", subRes, err)
 			}
 			fixture.mu.Lock()
 			defer fixture.mu.Unlock()
@@ -1440,20 +1525,25 @@ func TestWorkSessionCookieSurvivesReadAndSubmit(t *testing.T) {
 	}
 }
 
-// BeginWorkSession 让同一次作答的取题与最终提交共享 Cookie 容器；
-// 没有父作用域时两次调用各自隔离，读取时下发的会话 Cookie 无法带到提交。
-func TestWorkBeginSessionKeepsCookieAcrossMethods(t *testing.T) {
-	session := encodeTestSession(t)
+// 显式 SessionScope 与无状态 UpdatedSession 接力（含两阶段提交）均可跨调用保持轮换 Cookie；
+// 不传递新会话且不使用共享作用域时两次调用相互隔离。
+func TestWorkSessionScopeAndStatelessUpdatedSessionHandoff(t *testing.T) {
+	session := testSession()
 
+	// 1. 隔离调用不传递 UpdatedSession：按预期被拒绝。
 	isolated := newWorkFixture(t)
 	isolated.requireScope = true
-	isolatedPlatform := isolated.platform(t)
-	sheet, err := isolatedPlatform.ReadWork(context.Background(), session, workTaskRef())
+	isolatedClient := isolated.client(t)
+	readRes, err := isolatedClient.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := isolatedPlatform.SubmitWork(context.Background(), session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil); err == nil {
-		t.Fatal("没有作答作用域时提交不应成功")
+	if _, err := isolatedClient.SubmitWork(context.Background(), session, chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: readRes.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	}); err == nil {
+		t.Fatal("没有共享作用域且未传递 UpdatedSession 时提交不应成功")
 	}
 	isolated.mu.Lock()
 	isolatedRejected := isolated.rejectedScope
@@ -1463,32 +1553,61 @@ func TestWorkBeginSessionKeepsCookieAcrossMethods(t *testing.T) {
 		t.Fatalf("隔离调用未按预期拒绝: scope=%d post=%d", isolatedRejected, isolatedPostCount)
 	}
 
+	// 2. 显式 SessionScope：同一作用域内自动维持 Cookie 连续性。
 	scoped := newWorkFixture(t)
 	scoped.requireScope = true
-	scopedPlatform := scoped.platform(t)
-	sessionCtx, cleanup, err := scopedPlatform.BeginWorkSession(context.Background(), session)
+	scopedClient := scoped.client(t)
+	scope, err := scopedClient.NewSessionScope(session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cleanup()
-	sheet, err = scopedPlatform.ReadWork(sessionCtx, session, workTaskRef())
+	defer scope.Close()
+	scopedRead, err := scope.ReadWork(context.Background(), chaoxing.WorkReadRequest{Task: workTaskRef()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	submission, err := scopedPlatform.SubmitWork(sessionCtx, session, workTaskRef(), sheet.Fingerprint, workAnswers(), nil)
-	if err != nil || !submission.Accepted {
-		t.Fatalf("共享作用域提交结果错误: %+v %v", submission, err)
+	scopedSub, err := scope.SubmitWork(context.Background(), chaoxing.WorkSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: scopedRead.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
+	if err != nil || !scopedSub.Submission.Accepted {
+		t.Fatalf("共享作用域提交结果错误: %+v %v", scopedSub, err)
 	}
 	scoped.mu.Lock()
-	defer scoped.mu.Unlock()
-	if scoped.rejectedScope != 0 || scoped.rejectedSubmit != 0 || scoped.postCount != 1 {
-		t.Fatalf("共享作用域请求被拒绝: scope=%d submit=%d post=%d",
-			scoped.rejectedScope, scoped.rejectedSubmit, scoped.postCount)
+	if scoped.rejectedScope != 0 || scoped.rejectedSubmit != 0 || scoped.postCount != 1 || scoped.scopeIssued != 1 || scoped.submitCookie != scoped.quizCookie {
+		scoped.mu.Unlock()
+		t.Fatalf("共享作用域 Cookie 状态异常: scope=%d submit=%d post=%d issued=%d (%q != %q)",
+			scoped.rejectedScope, scoped.rejectedSubmit, scoped.postCount, scoped.scopeIssued, scoped.submitCookie, scoped.quizCookie)
 	}
-	if scoped.scopeIssued != 1 {
-		t.Fatalf("会话 Cookie 下发次数异常: %d", scoped.scopeIssued)
+	scoped.mu.Unlock()
+
+	// 3. 无状态 UpdatedSession + 两阶段 PrepareWorkSubmission -> CommitWorkSubmission 接力。
+	stateless := newWorkFixture(t)
+	stateless.requireScope = true
+	statelessClient := stateless.client(t)
+	r1, err := statelessClient.ReadWork(context.Background(), session, chaoxing.WorkReadRequest{Task: workTaskRef()})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if scoped.submitCookie != scoped.quizCookie {
-		t.Fatalf("提交未携带本次读取的 Cookie: %q != %q", scoped.submitCookie, scoped.quizCookie)
+	plan, err := statelessClient.PrepareWorkSubmission(context.Background(), r1.UpdatedSession, chaoxing.WorkPrepareSubmitRequest{
+		Task:        workTaskRef(),
+		Fingerprint: r1.Sheet.Fingerprint,
+		Answers:     workAnswers(),
+	})
+	if err != nil || plan.AlreadySubmitted {
+		t.Fatalf("两阶段 PrepareWorkSubmission 失败: %+v %v", plan, err)
+	}
+	commitRes, err := statelessClient.CommitWorkSubmission(context.Background(), plan.UpdatedSession, chaoxing.WorkCommitSubmitRequest{
+		Plan: plan,
+	})
+	if err != nil || !commitRes.Submission.Accepted {
+		t.Fatalf("两阶段 CommitWorkSubmission 失败: %+v %v", commitRes, err)
+	}
+	stateless.mu.Lock()
+	defer stateless.mu.Unlock()
+	if stateless.rejectedScope != 0 || stateless.rejectedSubmit != 0 || stateless.postCount != 1 {
+		t.Fatalf("无状态两阶段接力被拒绝: scope=%d submit=%d post=%d",
+			stateless.rejectedScope, stateless.rejectedSubmit, stateless.postCount)
 	}
 }

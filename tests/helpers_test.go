@@ -34,31 +34,17 @@ const (
 	maxWorkImageRaw = 2 << 20
 )
 
-var catalogTestRef = chaoxing.PlatformCourseRef{
-	ExternalCourseID: "101",
-	ExternalClassID:  "202",
-	CPI:              "303",
+var catalogTestRef = chaoxing.CourseRef{
+	CourseID: "101",
+	ClassID:  "202",
+	CPI:      "303",
 }
 
 func testSession() chaoxing.Session {
 	return chaoxing.Session{
-		Cookies:   []chaoxing.Cookie{{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true}},
-		UserAgent: "test-agent", Authorized: true,
-	}
-}
-
-func encodeTestSession(tb testing.TB) []byte {
-	tb.Helper()
-	return chaoxingtest.EncodeSession(tb, testSession())
-}
-
-func tlsClientFactory(server *httptest.Server, timeout time.Duration) chaoxingtest.ClientFactory {
-	return func(jar http.CookieJar) *http.Client {
-		return &http.Client{
-			Jar:       jar,
-			Transport: server.Client().Transport,
-			Timeout:   timeout,
-		}
+		Cookies:    []chaoxing.Cookie{{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true}},
+		UserAgent:  "test-agent",
+		Authorized: true,
 	}
 }
 
@@ -96,16 +82,17 @@ func testPlatformServer(t *testing.T) *httptest.Server {
 	}))
 }
 
-func testPlatform(tb testing.TB, server *httptest.Server) *chaoxing.Platform {
+func testClient(tb testing.TB, server *httptest.Server) *chaoxing.Client {
 	tb.Helper()
-	return testPlatformWithStudy(tb, server, "")
+	return testClientWithStudy(tb, server, "")
 }
 
-func testPlatformWithStudy(tb testing.TB, server *httptest.Server, studyURL string) *chaoxing.Platform {
+func testClientWithStudy(tb testing.TB, server *httptest.Server, studyURL string) *chaoxing.Client {
 	tb.Helper()
-	options := chaoxing.Options{
-		ReadOnlyEnabled: true,
-		RequestInterval: 50 * time.Millisecond,
+	options := chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 50},
 		Endpoints: chaoxing.Endpoints{
 			CourseList: server.URL + "/courselist",
 			Catalog:    server.URL + "/catalog",
@@ -113,12 +100,12 @@ func testPlatformWithStudy(tb testing.TB, server *httptest.Server, studyURL stri
 			Study:      studyURL,
 		},
 	}
-	options.AllowedHosts = []string{"127.0.0.1"}
-	platform, err := chaoxingtest.NewPlatform(tb, options, tlsClientFactory(server, 0))
+	client, err := chaoxingtest.NewClient(tb, options, server)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return platform
+	tb.Cleanup(client.Close)
+	return client
 }
 
 type workFixture struct {
@@ -196,7 +183,7 @@ func (f *workFixture) handle(w http.ResponseWriter, r *http.Request) {
 		cookie := f.quizCookie
 		scope := ""
 		if f.requireScope && f.scopeCookie == "" {
-			// 会话 Cookie 只在第一次读取时下发，之后不再重发：只有共享 Cookie 容器才能带到提交。
+			// 会话 Cookie 只在第一次读取时下发，之后不再重发：只有共享作用域或回传 UpdatedSession 才能带到提交。
 			f.scopeCookie = "scope-" + strconv.Itoa(f.workGetCount)
 			f.scopeIssued = f.workGetCount
 			scope = f.scopeCookie
@@ -293,11 +280,18 @@ func (f *workFixture) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *workFixture) platform(t *testing.T) *chaoxing.Platform {
+func (f *workFixture) client(t *testing.T) *chaoxing.Client {
 	t.Helper()
-	options := chaoxing.Options{
-		ReadOnlyEnabled: true,
-		RequestInterval: 50 * time.Millisecond,
+	options := chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{
+			AllowRead:       true,
+			AllowSubmitWork: true,
+		},
+		Network: chaoxing.NetworkOptions{
+			AllowedHosts: []string{"127.0.0.1"},
+			TimeoutMs:    f.clientTimeout.Milliseconds(),
+		},
+		Pacing: chaoxing.PacingConfig{RequestIntervalMs: 50},
 		Endpoints: chaoxing.Endpoints{
 			CourseList: f.server.URL + "/courselist",
 			Catalog:    f.server.URL + "/catalog",
@@ -306,13 +300,16 @@ func (f *workFixture) platform(t *testing.T) *chaoxing.Platform {
 			WorkSubmit: f.server.URL + "/submit",
 		},
 	}
-	options.AllowedHosts = []string{"127.0.0.1"}
-	options.Timeout = 2 * time.Second
-	platform, err := chaoxingtest.NewPlatform(t, options, tlsClientFactory(f.server, f.clientTimeout))
+	httpClient := &http.Client{
+		Transport: f.server.Client().Transport,
+		Timeout:   f.clientTimeout,
+	}
+	client, err := chaoxingtest.NewClientWithHTTPClient(t, options, httpClient)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return platform
+	t.Cleanup(client.Close)
+	return client
 }
 
 func workTestPNG(t *testing.T, width, height int) []byte {
@@ -399,17 +396,17 @@ func workPageHTML() string {
 </body></html>`
 }
 
-func workTaskRef() chaoxing.PlatformTaskRef {
-	return chaoxing.PlatformTaskRef{
-		Course: chaoxing.PlatformCourseRef{
-			ExternalCourseID: workCourseID,
-			ExternalClassID:  workClassID,
-			CPI:              workCPI,
-			CycleKey:         "current",
+func workTaskRef() chaoxing.TaskRef {
+	return chaoxing.TaskRef{
+		Course: chaoxing.CourseRef{
+			CourseID: workCourseID,
+			ClassID:  workClassID,
+			CPI:      workCPI,
+			CycleKey: "current",
 		},
-		ChapterExternalID: workChapterID,
-		ObjectID:          workObjectID,
-		TaskPointID:       workJobID,
+		ChapterID:   workChapterID,
+		ObjectID:    workObjectID,
+		TaskPointID: workJobID,
 	}
 }
 
@@ -423,14 +420,14 @@ func workAnswers() []chaoxing.WorkAnswer {
 	}
 }
 
-func requireWorkFailure(t *testing.T, err error, class chaoxing.FailureClass) *chaoxing.Failure {
+func requireWorkFailure(t *testing.T, err error, class chaoxing.FailureClass) *chaoxing.Error {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("期望失败 %s，实际成功", class)
 	}
-	var failure *chaoxing.Failure
+	var failure *chaoxing.Error
 	if !errors.As(err, &failure) {
-		t.Fatalf("错误不是可分类的 Failure: %v", err)
+		t.Fatalf("错误不是可分类的 Error: %v", err)
 	}
 	if failure.Class != class {
 		t.Fatalf("失败分类为 %s，期望 %s: %v", failure.Class, class, err)

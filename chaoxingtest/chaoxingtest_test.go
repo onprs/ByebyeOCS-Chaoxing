@@ -12,95 +12,7 @@ import (
 	chaoxing "github.com/onprs/ByebyeOCS-Chaoxing"
 )
 
-func TestNewPlatformConnectsIsolatedTLSServer(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/courselist" {
-			http.NotFound(w, r)
-			return
-		}
-		fmt.Fprint(w, `<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=101&clazzid=202&cpi=303">课程</a><span class="course-name" title="隔离测试课程"></span>`)
-	}))
-	defer server.Close()
-
-	opts := chaoxing.Options{
-		ReadOnlyEnabled: true,
-		RequestInterval: 50 * time.Millisecond,
-		Endpoints:       chaoxing.Endpoints{CourseList: server.URL + "/courselist"},
-	}
-	opts.AllowedHosts = []string{"127.0.0.1"}
-
-	platform, err := NewPlatform(t, opts, func(jar http.CookieJar) *http.Client {
-		return &http.Client{Jar: jar, Transport: server.Client().Transport}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session := EncodeSession(t, chaoxing.Session{
-		Cookies:    []chaoxing.Cookie{{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true}},
-		UserAgent:  "test-agent",
-		Authorized: true,
-	})
-	courses, err := platform.ListCourses(context.Background(), session)
-	if err != nil || len(courses) != 1 || courses[0].Title != "隔离测试课程" {
-		t.Fatalf("隔离测试平台读取失败: %+v / %v", courses, err)
-	}
-}
-
-func TestNewHTTPExecutorConnectsIsolatedTLSServer(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/cards":
-			fmt.Fprint(w, `mArg={"defaults":{"courseid":"101","clazzId":"202","cpi":"303","knowledgeid":"400"},"attachments":[{"type":"document","objectId":"doc-1","jobid":"job-1","jtoken":"token-1"}]};`)
-		case "/ananas/job/document":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"status":true,"msg":"考核点已经完成"}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	opts := chaoxing.HTTPExecutorOptions{
-		Enabled:         true,
-		Authorized:      true,
-		RequestInterval: 50 * time.Millisecond,
-		Endpoints:       chaoxing.Endpoints{Cards: server.URL + "/cards"},
-	}
-	opts.AllowedHosts = []string{"127.0.0.1"}
-
-	executor, err := NewHTTPExecutor(t, opts, func(jar http.CookieJar) *http.Client {
-		return &http.Client{Jar: jar, Transport: server.Client().Transport}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session := EncodeSession(t, chaoxing.Session{
-		Cookies:    []chaoxing.Cookie{{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true}},
-		UserAgent:  "test-agent",
-		Authorized: true,
-	})
-	result, err := executor.Execute(context.Background(), chaoxing.ExecutionRequest{
-		Session:  session,
-		TaskKind: "document",
-		Task: chaoxing.PlatformTaskRef{
-			CardIndex:         0,
-			ChapterExternalID: "400",
-			ObjectID:          "doc-1",
-			TaskPointID:       "job-1",
-			Course: chaoxing.PlatformCourseRef{
-				ExternalCourseID: "101",
-				ExternalClassID:  "202",
-				CPI:              "303",
-			},
-		},
-	})
-	if err != nil || !result.Completed || result.Media.Available ||
-		result.PlatformCompletion == nil || !result.PlatformCompletion.Passed {
-		t.Fatalf("隔离测试执行器执行失败: %+v / %v", result, err)
-	}
-}
-
-func TestNewVerifierAndProbesConnectIsolatedTLSServer(t *testing.T) {
+func TestNewClientConnectsIsolatedTLSServer(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/login":
@@ -117,73 +29,77 @@ func TestNewVerifierAndProbesConnectIsolatedTLSServer(t *testing.T) {
 		case "/json-probe":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			io.WriteString(w, `{"data":{"uid":"json-uid-1","expires_at":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}}`)
+		case "/courselist":
+			fmt.Fprint(w, `<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=101&clazzid=202&cpi=303">课程</a><span class="course-name" title="隔离测试课程"></span>`)
+		case "/cards":
+			fmt.Fprint(w, `mArg={"defaults":{"courseid":"101","clazzId":"202","cpi":"303","knowledgeid":"400"},"attachments":[{"type":"document","objectId":"doc-1","jobid":"job-1","jtoken":"token-1"}]};`)
+		case "/ananas/job/document":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"status":true,"msg":"考核点已经完成"}`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer server.Close()
 
-	clientFactory := func(jar http.CookieJar) *http.Client {
-		return &http.Client{Jar: jar, Transport: server.Client().Transport}
-	}
-
-	profileProbe, err := NewProfileSubjectProbe(t, chaoxing.ProfileProbeOptions{
-		Enabled:            true,
-		AccountURL:         server.URL + "/account",
-		SchoolURL:          server.URL + "/org",
-		Namespace:          "chaoxing-uid-v1",
-		EvidenceRef:        "fixture-evidence",
-		TTL:                24 * time.Hour,
-		AllowedHosts:       []string{"127.0.0.1"},
-		MinRequestInterval: 50 * time.Millisecond,
-	}, clientFactory)
+	client, err := NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{
+			AllowLogin:   true,
+			AllowRead:    true,
+			AllowExecute: true,
+		},
+		Pacing: chaoxing.PacingConfig{RequestIntervalMs: 50},
+		Endpoints: chaoxing.Endpoints{
+			Login:          server.URL + "/login",
+			AccountProfile: server.URL + "/account",
+			SchoolOrg:      server.URL + "/org",
+			CourseList:     server.URL + "/courselist",
+			Cards:          server.URL + "/cards",
+		},
+	}, server)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 
-	verifierOpts := chaoxing.VerifierOptions{
-		Enabled:            true,
-		LoginEnabled:       true,
-		ReadOnlyAuthorized: true,
-		Namespace:          "chaoxing-uid-v1",
-		EvidenceRef:        "fixture-evidence",
-		SubjectProbe:       profileProbe,
-		Endpoints:          chaoxing.Endpoints{Login: server.URL + "/login"},
-	}
-	verifierOpts.AllowedHosts = []string{"127.0.0.1"}
-	verifierOpts.MinRequestInterval = 50 * time.Millisecond
-
-	verifier, err := NewVerifier(t, verifierOpts, clientFactory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	subject, err := verifier.Verify(context.Background(), chaoxing.Credentials{
+	subject, err := client.LoginAndVerify(context.Background(), chaoxing.Credentials{
 		Account:  "user",
 		Password: "secret",
+	}, chaoxing.SubjectProbeRequest{
+		Mode:      "profile",
+		Namespace: "chaoxing-uid-v1",
 	})
 	if err != nil || subject.Subject != "123456789" || subject.DisplayName != "学生甲" || subject.School != "测试学校" {
 		t.Fatalf("隔离测试登录核验失败: %+v / %v", subject, err)
 	}
 
-	jsonProbe, err := NewJSONSubjectProbe(t, chaoxing.JSONProbeOptions{
-		Enabled:            true,
-		Endpoint:           server.URL + "/json-probe",
-		Namespace:          "chaoxing-json-v1",
-		EvidenceRef:        "fixture-evidence",
-		SubjectPath:        "data.uid",
-		ExpiresAtPath:      "data.expires_at",
-		AllowedHosts:       []string{"127.0.0.1"},
-		MinRequestInterval: 50 * time.Millisecond,
-	}, clientFactory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	evidence, err := jsonProbe.Probe(context.Background(), chaoxing.Session{
-		Cookies:    []chaoxing.Cookie{{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true}},
-		UserAgent:  "test-agent",
-		Authorized: true,
+	probeRes, err := client.ProbeSubject(context.Background(), subject.Session, chaoxing.SubjectProbeRequest{
+		Mode:         "json",
+		Namespace:    "chaoxing-json-v1",
+		JSONEndpoint: server.URL + "/json-probe",
+		JSONSpec: &chaoxing.JSONProbeSpec{
+			SubjectPath:   "data.uid",
+			ExpiresAtPath: "data.expires_at",
+		},
 	})
-	if err != nil || evidence.Subject != "json-uid-1" || evidence.Namespace != "chaoxing-json-v1" {
-		t.Fatalf("隔离测试 JSON 探针失败: %+v / %v", evidence, err)
+	if err != nil || probeRes.Evidence.Subject != "json-uid-1" || probeRes.Evidence.Namespace != "chaoxing-json-v1" {
+		t.Fatalf("隔离测试 JSON 探针失败: %+v / %v", probeRes, err)
+	}
+
+	listRes, err := client.ListCourses(context.Background(), subject.Session)
+	if err != nil || len(listRes.Courses) != 1 || listRes.Courses[0].Title != "隔离测试课程" {
+		t.Fatalf("隔离测试平台读取失败: %+v / %v", listRes, err)
+	}
+
+	docRes, err := client.ExecuteDocument(context.Background(), listRes.UpdatedSession, chaoxing.TaskRef{
+		CardIndex:   0,
+		ChapterID:   "400",
+		ObjectID:    "doc-1",
+		TaskPointID: "job-1",
+		Course:      chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303"},
+	})
+	if err != nil || !docRes.Completed || docRes.Media.Available ||
+		docRes.PlatformCompletion == nil || !docRes.PlatformCompletion.Passed {
+		t.Fatalf("隔离测试执行器执行失败: %+v / %v", docRes, err)
 	}
 }

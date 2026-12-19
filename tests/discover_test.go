@@ -92,9 +92,9 @@ func TestDiscoverAllCardsAndVerifyTheMatchingCard(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	platform := testPlatformWithStudy(t, server, server.URL+"/study")
-	course := chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303"}
-	snapshot, err := platform.DiscoverCourse(context.Background(), encodeTestSession(t), course)
+	client := testClientWithStudy(t, server, server.URL+"/study")
+	course := chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303"}
+	snapshot, err := client.DiscoverCourse(context.Background(), testSession(), course)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,11 +102,11 @@ func TestDiscoverAllCardsAndVerifyTheMatchingCard(t *testing.T) {
 	if len(items) != 3 || items[1].Kind != "document" || items[1].ObjectID != "job-read" || items[2].CardIndex != 2 {
 		t.Fatalf("后续卡片或无objectId的阅读任务遗漏: %+v", items)
 	}
-	check, err := platform.CheckTask(context.Background(), encodeTestSession(t), chaoxing.PlatformTaskRef{
-		Course: course, ChapterExternalID: "5001", CardIndex: 2, ObjectID: "work-quiz", TaskPointID: "work-quiz",
+	checkRes, err := client.CheckTask(context.Background(), testSession(), chaoxing.TaskRef{
+		Course: course, ChapterID: "5001", CardIndex: 2, ObjectID: "work-quiz", TaskPointID: "work-quiz",
 	})
-	if err != nil || !check.Passed || check.Status != chaoxing.CheckConfirmed {
-		t.Fatalf("独立核验没有读取目标卡片: %+v / %v", check, err)
+	if err != nil || !checkRes.Check.Passed || checkRes.Check.Status != chaoxing.CheckConfirmed {
+		t.Fatalf("独立核验没有读取目标卡片: %+v / %v", checkRes, err)
 	}
 }
 
@@ -128,14 +128,14 @@ func TestDiscoverCatalogGroupsNeverRequestCards(t *testing.T) {
 		io.WriteString(w, `mArg={"attachments":[]};`)
 	}))
 	defer server.Close()
-	snapshot, err := testPlatform(t, server).DiscoverCourse(context.Background(), encodeTestSession(t), catalogTestRef)
+	snapshot, err := testClient(t, server).DiscoverCourse(context.Background(), testSession(), catalogTestRef)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]int{"900": 1, "100": 1, "700": 1, "50": 1, "800": 1}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(snapshot.Chapters) != 7 || !reflect.DeepEqual(requested, want) || snapshot.Chapters[3].ParentExternalID != "100" {
+	if len(snapshot.Chapters) != 7 || !reflect.DeepEqual(requested, want) || snapshot.Chapters[3].ParentChapterID != "100" {
 		t.Fatalf("分组被读取为任务或并发读取改变层级：%v / %+v", requested, snapshot.Chapters)
 	}
 }
@@ -158,16 +158,16 @@ func TestDiscoverClosedChaptersNeverRequestHiddenCards(t *testing.T) {
 		io.WriteString(w, `mArg={"defaults":{"lastmodifytime":5},"attachments":[]};`)
 	}))
 	defer server.Close()
-	platform := testPlatform(t, server)
+	client := testClient(t, server)
 	for _, hinted := range []bool{false, true} {
-		var snapshot chaoxing.PlatformCourseSnapshot
+		var snapshot chaoxing.CourseSnapshot
 		var err error
 		if hinted {
-			snapshot, err = platform.DiscoverCourseWithHint(context.Background(), encodeTestSession(t), catalogTestRef, chaoxing.CourseStructureHint{
+			snapshot, err = client.DiscoverCourseWithHint(context.Background(), testSession(), catalogTestRef, chaoxing.CourseStructureHint{
 				ModifiedAt: 5, Indexes: map[string][]int{"701": {0}},
 			})
 		} else {
-			snapshot, err = platform.DiscoverCourse(context.Background(), encodeTestSession(t), catalogTestRef)
+			snapshot, err = client.DiscoverCourse(context.Background(), testSession(), catalogTestRef)
 		}
 		if err != nil || len(snapshot.Chapters) != 2 || !snapshot.Chapters[1].Closed || len(snapshot.Chapters[1].Attachments) != 0 {
 			t.Fatalf("关闭章节发现失败：%+v/%v", snapshot, err)
@@ -200,11 +200,11 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	platform := testPlatformWithStudy(t, server, server.URL+"/study")
-	ref := chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303", CycleKey: "current"}
-	session := encodeTestSession(t)
+	client := testClientWithStudy(t, server, server.URL+"/study")
+	ref := chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303", CycleKey: "current"}
+	session := testSession()
 
-	first, err := platform.DiscoverCourse(context.Background(), session, ref)
+	first, err := client.DiscoverCourse(context.Background(), session, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 		ModifiedAt: first.PlatformModifiedAt,
 		Indexes:    map[string][]int{"5001": {0}, "5002": {0}},
 	}
-	second, err := platform.DiscoverCourseWithHint(context.Background(), session, ref, hint)
+	second, err := client.DiscoverCourseWithHint(context.Background(), session, ref, hint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 
 	// 平台时间戳变化：必须退回完整发现，重新枚举页码。
 	modified.Store(456)
-	third, err := platform.DiscoverCourseWithHint(context.Background(), session, ref, hint)
+	third, err := client.DiscoverCourseWithHint(context.Background(), session, ref, hint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 	// 出现新章节（指纹缺键）：退回完整发现。
 	modified.Store(456)
 	missing := chaoxing.CourseStructureHint{ModifiedAt: 456, Indexes: map[string][]int{"5001": {0}}}
-	if _, err := platform.DiscoverCourseWithHint(context.Background(), session, ref, missing); err != nil {
+	if _, err := client.DiscoverCourseWithHint(context.Background(), session, ref, missing); err != nil {
 		t.Fatal(err)
 	}
 	if studyCalls.Load() != 6 {
@@ -263,7 +263,7 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 		Indexes:    map[string][]int{"5001": {0}, "5002": {}},
 	}
 	before := studyCalls.Load()
-	if _, err := platform.DiscoverCourseWithHint(context.Background(), session, ref, emptyChapter); err != nil {
+	if _, err := client.DiscoverCourseWithHint(context.Background(), session, ref, emptyChapter); err != nil {
 		t.Fatal(err)
 	}
 	if studyCalls.Load() != before {
@@ -282,16 +282,16 @@ func TestCourseCoverMetadataUsesCourseContainer(t *testing.T) {
 <a href="/stucoursemiddle?courseid=103&amp;clazzid=203&amp;cpi=303"><span class="course-name" title="第三门课"></span></a></div></div>`)
 	}))
 	defer server.Close()
-	platform := testPlatform(t, server)
-	courses, err := platform.ListCourses(context.Background(), encodeTestSession(t))
-	if err != nil || len(courses) != 3 {
-		t.Fatalf("课程读取失败：%+v %v", courses, err)
+	client := testClient(t, server)
+	res, err := client.ListCourses(context.Background(), testSession())
+	if err != nil || len(res.Courses) != 3 {
+		t.Fatalf("课程读取失败：%+v %v", res.Courses, err)
 	}
-	for _, course := range courses {
+	for _, course := range res.Courses {
 		if !course.CoverKnown {
 			t.Fatal("已识别课程容器没有记录封面读取事实")
 		}
-		switch course.ExternalCourseID {
+		switch course.CourseID {
 		case "101":
 			if course.CoverURL != server.URL+"/covers/first.png" || course.Title != "第一门课" || course.Teacher != "测试教师" {
 				t.Fatal("第一门课程名称、教师或封面关联错误")
@@ -323,13 +323,8 @@ func TestCoverFetchDoesNotForwardSessionAndReturnsSmallJPEG(t *testing.T) {
 		_, _ = w.Write(payload)
 	}))
 	defer server.Close()
-	platform := testPlatform(t, server)
-	ctx, release, err := platform.BeginSession(context.Background(), encodeTestSession(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	cover, err := platform.FetchCourseCover(ctx, server.URL+"/cover.png")
+	client := testClient(t, server)
+	cover, err := client.FetchCourseCover(context.Background(), server.URL+"/cover.png")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,16 +360,16 @@ func TestSharedCardLayoutKeepsUserProgressFresh(t *testing.T) {
 	}))
 	defer server.Close()
 	store := &testResourceStore{}
-	newPlatform := func() *chaoxing.Platform {
-		platform := testPlatformWithStudy(t, server, server.URL+"/study")
-		platform.SetResourceCache(store)
-		return platform
+	newClient := func() *chaoxing.Client {
+		client := testClientWithStudy(t, server, server.URL+"/study")
+		client.SetResourceCache(store)
+		return client
 	}
-	platform := newPlatform()
-	ref := chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303", CycleKey: "current"}
-	read := func(p *chaoxing.Platform, ref chaoxing.PlatformCourseRef) chaoxing.PlatformAttachment {
+	client := newClient()
+	ref := chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303", CycleKey: "current"}
+	read := func(c *chaoxing.Client, ref chaoxing.CourseRef) chaoxing.Attachment {
 		t.Helper()
-		snapshot, err := p.DiscoverCourse(context.Background(), encodeTestSession(t), ref)
+		snapshot, err := c.DiscoverCourse(context.Background(), testSession(), ref)
 		if err != nil || len(snapshot.Chapters) != 1 || len(snapshot.Chapters[0].Attachments) != 1 {
 			t.Fatalf("读取失败：%#v %v", snapshot, err)
 		}
@@ -383,24 +378,24 @@ func TestSharedCardLayoutKeepsUserProgressFresh(t *testing.T) {
 		}
 		return snapshot.Chapters[0].Attachments[0]
 	}
-	first := read(platform, ref)
+	first := read(client, ref)
 	ref.CPI = "304"
-	second := read(platform, ref)
-	// 重建适配器代表进程重启，仍通过持久缓存省去章节目录请求。
-	third := read(newPlatform(), ref)
+	second := read(client, ref)
+	// 重建客户端代表进程重启，仍通过持久缓存省去章节目录请求。
+	third := read(newClient(), ref)
 	if !first.Passed || first.PlayedSeconds != 30 || second.Passed || third.Passed || second.PlayedSeconds != 0 {
 		t.Fatalf("个人进度被共享：%+v %+v %+v", first, second, third)
 	}
 	if studyCalls.Load() != 1 || catalogCalls.Load() != 3 || cardCalls.Load() != 3 {
 		t.Fatalf("共享缓存未减少结构请求或跳过了个人读取：study=%d catalog=%d cards=%d", studyCalls.Load(), catalogCalls.Load(), cardCalls.Load())
 	}
-	ref.ExternalClassID = "205"
-	read(platform, ref)
+	ref.ClassID = "205"
+	read(client, ref)
 	if studyCalls.Load() != 2 {
 		t.Fatal("不同班级误用目录缓存")
 	}
 	ref.CPI = "999"
-	if _, err := platform.DiscoverCourse(context.Background(), encodeTestSession(t), ref); err == nil {
+	if _, err := client.DiscoverCourse(context.Background(), testSession(), ref); err == nil {
 		t.Fatal("缓存绕过了当前用户的课程访问校验")
 	}
 }
@@ -426,9 +421,9 @@ func TestDiscoveryBoundsConcurrencyAndKeepsOrder(t *testing.T) {
 		io.WriteString(w, `var mArg={"attachments":[]};`)
 	}))
 	defer server.Close()
-	platform := testPlatform(t, server)
-	snapshot, err := platform.DiscoverCourse(context.Background(), encodeTestSession(t), chaoxing.PlatformCourseRef{
-		ExternalCourseID: "101", ExternalClassID: "202", CPI: "303",
+	client := testClient(t, server)
+	snapshot, err := client.DiscoverCourse(context.Background(), testSession(), chaoxing.CourseRef{
+		CourseID: "101", ClassID: "202", CPI: "303",
 	})
 	if err != nil || len(snapshot.Chapters) != 10 {
 		t.Fatalf("并发读取失败：%+v %v", snapshot, err)
@@ -437,7 +432,7 @@ func TestDiscoveryBoundsConcurrencyAndKeepsOrder(t *testing.T) {
 		t.Fatalf("并发超出边界或仍为串行：%d", peak.Load())
 	}
 	for index, chapter := range snapshot.Chapters {
-		if chapter.ExternalID != strconv.Itoa(5001+index) || chapter.SortOrder != index {
+		if chapter.ChapterID != strconv.Itoa(5001+index) || chapter.SortOrder != index {
 			t.Fatal("并发读取改变了章节顺序")
 		}
 	}

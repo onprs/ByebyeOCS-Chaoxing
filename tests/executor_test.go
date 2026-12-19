@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"sync"
 	"testing"
-	"time"
 
 	chaoxing "github.com/onprs/ByebyeOCS-Chaoxing"
 	"github.com/onprs/ByebyeOCS-Chaoxing/chaoxingtest"
@@ -52,50 +51,42 @@ func TestDocumentAndReadingRequireIndependentTaskConfirmation(t *testing.T) {
 				}))
 				defer server.Close()
 				target, _ := url.Parse(server.URL)
-				endpoints := chaoxing.Endpoints{
-					Cards:      server.URL + "/cards",
-					Catalog:    server.URL + "/catalog",
-					CourseList: server.URL + "/courses",
-				}
-				execOpts := chaoxing.HTTPExecutorOptions{
-					Enabled: true, Authorized: true, Endpoints: endpoints,
-					RequestInterval: 50 * time.Millisecond,
-				}
-				execOpts.AllowedHosts = []string{target.Hostname()}
-				executor, err := chaoxingtest.NewHTTPExecutor(t, execOpts, tlsClientFactory(server, 0))
-				if err != nil {
-					t.Fatal(err)
-				}
-				platOpts := chaoxing.Options{
-					ReadOnlyEnabled: true, Endpoints: endpoints,
-					RequestInterval: 50 * time.Millisecond,
-				}
-				platOpts.AllowedHosts = []string{target.Hostname()}
-				platform, err := chaoxingtest.NewPlatform(t, platOpts, tlsClientFactory(server, 0))
-				if err != nil {
-					t.Fatal(err)
-				}
-				request := chaoxing.ExecutionRequest{
-					TaskKind: "document",
-					Session:  encodeTestSession(t),
-					Task: chaoxing.PlatformTaskRef{
-						CardIndex:         2,
-						Course:            chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303"},
-						ChapterExternalID: "5001",
-						TaskPointID:       "document-job",
-						ObjectID:          "document-job",
+				client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+					Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true, AllowExecute: true},
+					Network:      chaoxing.NetworkOptions{AllowedHosts: []string{target.Hostname()}},
+					Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 50},
+					Endpoints: chaoxing.Endpoints{
+						Cards:      server.URL + "/cards",
+						Catalog:    server.URL + "/catalog",
+						CourseList: server.URL + "/courses",
 					},
+				}, server)
+				if err != nil {
+					t.Fatal(err)
 				}
-				before, err := platform.CheckTask(context.Background(), request.Session, request.Task)
-				if err != nil || before.Passed {
+				defer client.Close()
+
+				session := testSession()
+				task := chaoxing.TaskRef{
+					CardIndex:   2,
+					Course:      chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303"},
+					ChapterID:   "5001",
+					TaskPointID: "document-job",
+					ObjectID:    "document-job",
+				}
+				before, err := client.CheckTask(context.Background(), session, task)
+				if err != nil || before.Check.Passed {
 					t.Fatal("执行前核验错误")
 				}
-				result, err := executor.Execute(context.Background(), request)
+				result, err := client.RunMedia(context.Background(), session, chaoxing.MediaRunRequest{
+					TaskKind: "document",
+					Task:     task,
+				}, nil)
 				if err != nil || !result.Completed || result.Media.Available {
 					t.Fatalf("请求没有正常结束: %+v / %v", result, err)
 				}
-				after, err := platform.CheckTask(context.Background(), request.Session, request.Task)
-				if err != nil || after.Passed != confirm || calls != 2 || result.PlatformCompletion != nil {
+				after, err := client.CheckTask(context.Background(), result.UpdatedSession, task)
+				if err != nil || after.Check.Passed != confirm || calls != 2 || result.PlatformCompletion != nil {
 					t.Fatalf("请求受理替代了平台确认: %+v / %v / %d", after, err, calls)
 				}
 			})

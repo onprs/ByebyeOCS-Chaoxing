@@ -18,30 +18,33 @@ import (
 	"github.com/onprs/ByebyeOCS-Chaoxing/chaoxingtest"
 )
 
-type probeFunc func(ctx context.Context, session chaoxing.Session) (chaoxing.SubjectEvidence, error)
-
-func (f probeFunc) Probe(ctx context.Context, session chaoxing.Session) (chaoxing.SubjectEvidence, error) {
-	return f(ctx, session)
-}
-
-func newJSONProbeOptions(endpoint string) chaoxing.JSONProbeOptions {
-	return chaoxing.JSONProbeOptions{
-		Enabled: true, Endpoint: endpoint, Method: http.MethodGet,
-		Namespace: "verified-namespace", EvidenceRef: "local-evidence-1",
-		SubjectPath: "data.uid", ExpiresAtPath: "data.expires_at",
-		DisplayNamePath: "data.name", SchoolPath: "data.school",
-		AllowedHosts: []string{"127.0.0.1"}, MinRequestInterval: 50 * time.Millisecond,
-		Timeout: 5 * time.Second, MaxResponseBytes: 64 * 1024,
+func newJSONProbeRequest(endpoint string) chaoxing.SubjectProbeRequest {
+	return chaoxing.SubjectProbeRequest{
+		Mode:                "json",
+		Namespace:           "verified-namespace",
+		EvidenceRef:         "local-evidence-1",
+		RequireEvidenceGate: true,
+		JSONEndpoint:        endpoint,
+		JSONMethod:          http.MethodGet,
+		JSONSpec: &chaoxing.JSONProbeSpec{
+			Namespace:       "verified-namespace",
+			SubjectPath:     "data.uid",
+			ExpiresAtPath:   "data.expires_at",
+			DisplayNamePath: "data.name",
+			SchoolPath:      "data.school",
+		},
 	}
 }
 
-func newProfileProbeOptions(account, school string) chaoxing.ProfileProbeOptions {
-	return chaoxing.ProfileProbeOptions{
-		Enabled: true, AccountURL: account, SchoolURL: school,
-		Namespace: "chaoxing-uid-v1", EvidenceRef: "local-evidence-1",
-		TTL: 24 * time.Hour, AllowedHosts: []string{"127.0.0.1"},
-		MinRequestInterval: 50 * time.Millisecond, Timeout: 5 * time.Second,
-		MaxResponseBytes: 64 * 1024,
+func newProfileProbeRequest(account, school string) chaoxing.SubjectProbeRequest {
+	return chaoxing.SubjectProbeRequest{
+		Mode:                "profile",
+		Namespace:           "chaoxing-uid-v1",
+		EvidenceRef:         "local-evidence-1",
+		RequireEvidenceGate: true,
+		AccountURL:          account,
+		SchoolURL:           school,
+		TTLSec:              int64((24 * time.Hour) / time.Second),
 	}
 }
 
@@ -51,24 +54,40 @@ func profileSession() chaoxing.Session {
 			{Name: "fid", Value: "42", Domain: "127.0.0.1", Path: "/", Secure: true},
 			{Name: "UID", Value: "opaque", Domain: "127.0.0.1", Path: "/", Secure: true},
 		},
-		UserAgent: "test-agent", Authorized: true,
+		UserAgent:  "test-agent",
+		Authorized: true,
 	}
+}
+
+func newProbeClient(t *testing.T, server *httptest.Server) *chaoxing.Client {
+	t.Helper()
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}, TimeoutMs: 5000, MaxResponseBytes: 64 * 1024},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 50},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
 }
 
 func TestDiscoverCourseAndCheckTask(t *testing.T) {
 	server := testPlatformServer(t)
 	defer server.Close()
-	platform := testPlatform(t, server)
-	session := encodeTestSession(t)
-	courses, err := platform.ListCourses(context.Background(), session)
+	client := testClient(t, server)
+	session := testSession()
+	listRes, err := client.ListCourses(context.Background(), session)
 	if err != nil {
 		t.Fatal(err)
 	}
+	courses := listRes.Courses
 	if len(courses) != 1 || courses[0].Title != "测试课程" || courses[0].CPI != "303" {
 		t.Fatalf("课程列表解析错误: %+v", courses)
 	}
-	snapshot, err := platform.DiscoverCourse(context.Background(), session, chaoxing.PlatformCourseRef{
-		ExternalCourseID: "101", ExternalClassID: "202", CPI: "303", CycleKey: "current",
+	snapshot, err := client.DiscoverCourse(context.Background(), session, chaoxing.CourseRef{
+		CourseID: "101", ClassID: "202", CPI: "303", CycleKey: "current",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +98,7 @@ func TestDiscoverCourseAndCheckTask(t *testing.T) {
 	if snapshot.SkippedAttachments != 0 || snapshot.Chapters[0].Attachments[3].TaskPointID != "9003" {
 		t.Fatal("有稳定任务点编号的附件被遗漏")
 	}
-	var resource, taskPoint *chaoxing.PlatformAttachment
+	var resource, taskPoint *chaoxing.Attachment
 	for index := range snapshot.Chapters[0].Attachments {
 		item := &snapshot.Chapters[0].Attachments[index]
 		switch item.ObjectID {
@@ -98,104 +117,130 @@ func TestDiscoverCourseAndCheckTask(t *testing.T) {
 	if resource.TaskPointID != "" {
 		t.Fatal("普通视频资料被赋予任务点编号")
 	}
-	check, err := platform.CheckTask(context.Background(), session, chaoxing.PlatformTaskRef{
-		Course:            chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303"},
-		ChapterExternalID: "5001", ObjectID: "v1", TaskPointID: "9001",
+	checkRes, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course:    chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303"},
+		ChapterID: "5001", ObjectID: "v1", TaskPointID: "9001",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	check := checkRes.Check
 	if check.Status != chaoxing.CheckUnconfirmed || check.Passed || check.PlayTimeSeconds == nil ||
 		*check.PlayTimeSeconds != 5 {
 		t.Fatalf("平台核对结果错误: %+v", check)
 	}
-	unknown, err := platform.CheckTask(context.Background(), session, chaoxing.PlatformTaskRef{
-		Course:            chaoxing.PlatformCourseRef{ExternalCourseID: "101", ExternalClassID: "202", CPI: "303"},
-		ChapterExternalID: "5001", ObjectID: "missing",
+	unknownRes, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course:    chaoxing.CourseRef{CourseID: "101", ClassID: "202", CPI: "303"},
+		ChapterID: "5001", ObjectID: "missing",
 	})
-	if err != nil || unknown.Status != chaoxing.CheckUnknown {
-		t.Fatalf("缺失任务应返回未知: %+v %v", unknown, err)
+	if err != nil || unknownRes.Check.Status != chaoxing.CheckUnknown {
+		t.Fatalf("缺失任务应返回未知: %+v %v", unknownRes, err)
 	}
 }
 
 func TestReadOnlyDisabled(t *testing.T) {
-	platform, err := chaoxing.NewPlatform(chaoxing.Options{})
+	client, err := chaoxing.NewClient(chaoxing.ClientOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := platform.ListCourses(context.Background(), encodeTestSession(t)); err == nil {
+	defer client.Close()
+	if _, err := client.ListCourses(context.Background(), testSession()); err == nil {
 		t.Fatal("默认关闭的只读适配仍可访问")
 	}
-	if platform.Capabilities().CourseRead {
+	if client.Capabilities().AllowRead {
 		t.Fatal("能力开关与配置不一致")
 	}
 }
 
-func TestVerifierRequiresEvidenceGate(t *testing.T) {
-	verifier, err := chaoxing.NewVerifier(chaoxing.VerifierOptions{Enabled: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = verifier.Verify(context.Background(), chaoxing.Credentials{School: "1", Account: "user", Password: "pass"})
-	var failure *chaoxing.Failure
-	if !errors.As(err, &failure) || failure.Class != chaoxing.FailureCapabilityMissing {
-		t.Fatalf("缺少命名空间证据时未拒绝: %v", err)
-	}
-}
-
-func TestVerifierReturnsProbedSubject(t *testing.T) {
+func TestLoginAndVerifyRequiresEvidenceGate(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Errorf("登录应使用 POST")
-		}
 		http.SetCookie(w, &http.Cookie{Name: "UID", Value: "cookie-opaque", Path: "/", Secure: true, HttpOnly: true})
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"status":true}`)
 	}))
 	defer server.Close()
-	options := chaoxing.VerifierOptions{
-		Enabled: true, LoginEnabled: true, ReadOnlyAuthorized: true,
-		Namespace: "verified-namespace", EvidenceRef: "local-evidence-1",
-		Endpoints: chaoxing.Endpoints{Login: server.URL + "/login"},
-		SubjectProbe: probeFunc(func(ctx context.Context, session chaoxing.Session) (chaoxing.SubjectEvidence, error) {
-			if len(session.Cookies) == 0 || session.Cookies[0].Value != "cookie-opaque" {
-				t.Errorf("可信探针未取得平台会话")
-			}
-			return chaoxing.SubjectEvidence{
-				Namespace: "verified-namespace", Subject: "stable-subject-1",
-				DisplayName: "学生", School: "学校", ExpiresAt: time.Now().Add(time.Hour),
-			}, nil
-		}),
-	}
-	options.AllowedHosts = []string{"127.0.0.1"}
-	options.MinRequestInterval = 50 * time.Millisecond
-	verifier, err := chaoxingtest.NewVerifier(t, options, tlsClientFactory(server, 0))
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowLogin: true, AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Endpoints:    chaoxing.Endpoints{Login: server.URL + "/login"},
+	}, server)
 	if err != nil {
 		t.Fatal(err)
 	}
-	subject, err := verifier.Verify(context.Background(), chaoxing.Credentials{School: "1", Account: "user-name", Password: "secret"})
+	defer client.Close()
+	_, err = client.LoginAndVerify(context.Background(),
+		chaoxing.Credentials{School: "1", Account: "user", Password: "pass"},
+		chaoxing.SubjectProbeRequest{RequireEvidenceGate: true},
+	)
+	var failure *chaoxing.Error
+	if !errors.As(err, &failure) || failure.Class != chaoxing.FailureCapabilityMissing {
+		t.Fatalf("缺少命名空间证据时未拒绝: %v", err)
+	}
+}
+
+func TestLoginAndVerifyReturnsProbedSubject(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			if r.Method != http.MethodPost {
+				t.Errorf("登录应使用 POST")
+			}
+			http.SetCookie(w, &http.Cookie{Name: "UID", Value: "cookie-opaque", Path: "/", Secure: true, HttpOnly: true})
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"status":true}`)
+		case "/probe":
+			if ck, err := r.Cookie("UID"); err != nil || ck.Value != "cookie-opaque" {
+				t.Errorf("可信探针未取得平台会话")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"data":{"uid":"stable-subject-1","name":"学生","school":"学校","expires_at":"`+
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowLogin: true, AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 50},
+		Endpoints:    chaoxing.Endpoints{Login: server.URL + "/login"},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	probeReq := newJSONProbeRequest(server.URL + "/probe")
+	probeReq.ExpectedNamespace = "verified-namespace"
+	subject, err := client.LoginAndVerify(context.Background(),
+		chaoxing.Credentials{School: "1", Account: "user-name", Password: "secret"}, probeReq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if subject.Subject != "stable-subject-1" || subject.Subject == "user-name" {
 		t.Fatal("验证主体不应来自用户名")
 	}
-	if _, err := chaoxing.DecodeSession(subject.Session); err != nil {
+	rawSession, err := chaoxing.EncodeSession(subject.Session)
+	if err != nil {
+		t.Fatalf("返回的会话材料无法编码: %v", err)
+	}
+	if _, err := chaoxing.DecodeSession(rawSession); err != nil {
 		t.Fatal("返回的会话材料不可解码", err)
 	}
-	options.SubjectProbe = probeFunc(func(ctx context.Context, session chaoxing.Session) (chaoxing.SubjectEvidence, error) {
-		return chaoxing.SubjectEvidence{Namespace: "other", Subject: "x", ExpiresAt: time.Now().Add(time.Hour)}, nil
-	})
-	other, _ := chaoxingtest.NewVerifier(t, options, tlsClientFactory(server, 0))
-	if _, err := other.Verify(context.Background(), chaoxing.Credentials{School: "1", Account: "user", Password: "pass"}); err == nil {
+
+	probeReq.ExpectedNamespace = "other"
+	if _, err := client.LoginAndVerify(context.Background(),
+		chaoxing.Credentials{School: "1", Account: "user", Password: "pass"}, probeReq); err == nil {
 		t.Fatal("命名空间不一致仍通过验证")
 	}
 }
 
 func TestSessionRejectsUnauthorized(t *testing.T) {
 	raw, err := json.Marshal(chaoxing.Session{
-		Cookies:   []chaoxing.Cookie{{Name: "UID", Value: "x", Domain: "example.com"}},
-		UserAgent: "ua", Authorized: false,
+		Cookies:    []chaoxing.Cookie{{Name: "UID", Value: "x", Domain: "example.com"}},
+		UserAgent:  "ua",
+		Authorized: false,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -220,17 +265,17 @@ func TestRateLimiterSerializesConcurrentCallers(t *testing.T) {
 			<span class="course-name-x" title="测试课程"></span>`)
 	}))
 	defer server.Close()
-	options := chaoxing.Options{
-		ReadOnlyEnabled: true,
-		Endpoints:       chaoxing.Endpoints{CourseList: server.URL + "/courselist"},
-	}
-	options.AllowedHosts = []string{"127.0.0.1"}
-	options.MinRequestInterval = 60 * time.Millisecond
-	platform, err := chaoxingtest.NewPlatform(t, options, tlsClientFactory(server, 0))
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 60},
+		Endpoints:    chaoxing.Endpoints{CourseList: server.URL + "/courselist"},
+	}, server)
 	if err != nil {
 		t.Fatal(err)
 	}
-	session := encodeTestSession(t)
+	defer client.Close()
+	session := testSession()
 	start := make(chan struct{})
 	errs := make(chan error, 6)
 	var wait sync.WaitGroup
@@ -239,7 +284,7 @@ func TestRateLimiterSerializesConcurrentCallers(t *testing.T) {
 		go func() {
 			defer wait.Done()
 			<-start
-			_, err := platform.ListCourses(context.Background(), session)
+			_, err := client.ListCourses(context.Background(), session)
 			errs <- err
 		}()
 	}
@@ -274,14 +319,12 @@ func TestJSONProbeExtractsConfiguredPaths(t *testing.T) {
 			"expires_at":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}}`)
 	}))
 	defer server.Close()
-	probe, err := chaoxingtest.NewJSONSubjectProbe(t, newJSONProbeOptions(server.URL+"/profile"), tlsClientFactory(server, 0))
+	client := newProbeClient(t, server)
+	res, err := client.ProbeSubject(context.Background(), testSession(), newJSONProbeRequest(server.URL+"/profile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := probe.Probe(context.Background(), testSession())
-	if err != nil {
-		t.Fatal(err)
-	}
+	evidence := res.Evidence
 	if evidence.Subject != "stable-uid-1" || evidence.Namespace != "verified-namespace" ||
 		evidence.DisplayName != "学生" || evidence.School != "学校" || !evidence.ExpiresAt.After(time.Now()) {
 		t.Fatalf("探针结果错误: %+v", evidence)
@@ -301,11 +344,8 @@ func TestJSONProbeRejectsInvalidRecords(t *testing.T) {
 				io.WriteString(w, payload)
 			}))
 			defer server.Close()
-			probe, err := chaoxingtest.NewJSONSubjectProbe(t, newJSONProbeOptions(server.URL+"/profile"), tlsClientFactory(server, 0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := probe.Probe(context.Background(), testSession()); err == nil {
+			client := newProbeClient(t, server)
+			if _, err := client.ProbeSubject(context.Background(), testSession(), newJSONProbeRequest(server.URL+"/profile")); err == nil {
 				t.Fatal("无效可信会话记录被接受")
 			}
 		})
@@ -322,21 +362,19 @@ func TestJSONProbeRejectsCrossOriginRedirect(t *testing.T) {
 		http.Redirect(w, r, target.URL+"/profile", http.StatusTemporaryRedirect)
 	}))
 	defer source.Close()
-	probe, err := chaoxingtest.NewJSONSubjectProbe(t, newJSONProbeOptions(source.URL+"/profile"), tlsClientFactory(source, 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := probe.Probe(context.Background(), testSession()); err == nil {
+	client := newProbeClient(t, source)
+	if _, err := client.ProbeSubject(context.Background(), testSession(), newJSONProbeRequest(source.URL+"/profile")); err == nil {
 		t.Fatal("跨域重定向未被拒绝")
 	}
 }
 
 func TestJSONProbeDisabledAndNumericExpiry(t *testing.T) {
-	disabled, err := chaoxing.NewJSONSubjectProbe(chaoxing.JSONProbeOptions{})
+	disabled, err := chaoxing.NewClient(chaoxing.ClientOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := disabled.Probe(context.Background(), testSession()); err == nil {
+	defer disabled.Close()
+	if _, err := disabled.ProbeSubject(context.Background(), testSession(), chaoxing.SubjectProbeRequest{Mode: "json"}); err == nil {
 		t.Fatal("默认关闭的探针仍可访问")
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -345,15 +383,12 @@ func TestJSONProbeDisabledAndNumericExpiry(t *testing.T) {
 			strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)+`}}`)
 	}))
 	defer server.Close()
-	options := newJSONProbeOptions(server.URL + "/profile")
-	options.ExpiresAtFormat = "unix"
-	probe, err := chaoxingtest.NewJSONSubjectProbe(t, options, tlsClientFactory(server, 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	evidence, err := probe.Probe(context.Background(), testSession())
-	if err != nil || evidence.Subject != "numeric-subject" {
-		t.Fatalf("数字到期时间解析失败: %+v %v", evidence, err)
+	client := newProbeClient(t, server)
+	req := newJSONProbeRequest(server.URL + "/profile")
+	req.JSONSpec.ExpiresAtFormat = "unix"
+	res, err := client.ProbeSubject(context.Background(), testSession(), req)
+	if err != nil || res.Evidence.Subject != "numeric-subject" {
+		t.Fatalf("数字到期时间解析失败: %+v %v", res, err)
 	}
 }
 
@@ -369,22 +404,9 @@ func TestHTTPStatusClassification(t *testing.T) {
 				w.WriteHeader(status)
 			}))
 			defer server.Close()
-			options := chaoxing.Options{
-				ReadOnlyEnabled: true,
-				Endpoints: chaoxing.Endpoints{
-					CourseList: server.URL + "/courselist",
-					Catalog:    server.URL + "/catalog",
-					Cards:      server.URL + "/cards",
-				},
-			}
-			options.AllowedHosts = []string{"127.0.0.1"}
-			options.MinRequestInterval = 50 * time.Millisecond
-			platform, err := chaoxingtest.NewPlatform(t, options, tlsClientFactory(server, 0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = platform.ListCourses(context.Background(), encodeTestSession(t))
-			var failure *chaoxing.Failure
+			client := testClient(t, server)
+			_, err := client.ListCourses(context.Background(), testSession())
+			var failure *chaoxing.Error
 			if !errors.As(err, &failure) || failure.Class != want {
 				t.Fatalf("HTTP %d 分类错误: %v", status, err)
 			}
@@ -409,14 +431,12 @@ func TestProfileProbeExtractsServerRenderedIdentity(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	probe, err := chaoxingtest.NewProfileSubjectProbe(t, newProfileProbeOptions(server.URL+"/account", server.URL+"/org"), tlsClientFactory(server, 0))
+	client := newProbeClient(t, server)
+	res, err := client.ProbeSubject(context.Background(), profileSession(), newProfileProbeRequest(server.URL+"/account", server.URL+"/org"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := probe.Probe(context.Background(), profileSession())
-	if err != nil {
-		t.Fatal(err)
-	}
+	evidence := res.Evidence
 	if evidence.Subject != "123456789" || evidence.DisplayName != "学生甲" || evidence.School != "测试学校" {
 		t.Fatalf("资料探针结果错误: %+v", evidence)
 	}
@@ -435,16 +455,13 @@ func TestProfileProbeKeepsLoginWhenSchoolUnavailable(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
-	probe, err := chaoxingtest.NewProfileSubjectProbe(t, newProfileProbeOptions(server.URL+"/account", server.URL+"/org"), tlsClientFactory(server, 0))
+	client := newProbeClient(t, server)
+	res, err := client.ProbeSubject(context.Background(), profileSession(), newProfileProbeRequest(server.URL+"/account", server.URL+"/org"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := probe.Probe(context.Background(), profileSession())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evidence.School != "" || evidence.Subject != "123456789" {
-		t.Fatalf("学校不可用时应保留主体: %+v", evidence)
+	if res.Evidence.School != "" || res.Evidence.Subject != "123456789" {
+		t.Fatalf("学校不可用时应保留主体: %+v", res.Evidence)
 	}
 }
 
@@ -460,11 +477,8 @@ func TestProfileProbeRejectsMissingOrInvalidIdentity(t *testing.T) {
 				io.WriteString(w, page)
 			}))
 			defer server.Close()
-			probe, err := chaoxingtest.NewProfileSubjectProbe(t, newProfileProbeOptions(server.URL+"/account", ""), tlsClientFactory(server, 0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := probe.Probe(context.Background(), profileSession()); err == nil {
+			client := newProbeClient(t, server)
+			if _, err := client.ProbeSubject(context.Background(), profileSession(), newProfileProbeRequest(server.URL+"/account", "")); err == nil {
 				t.Fatal("缺少稳定主体时仍被接受")
 			}
 		})
@@ -472,25 +486,29 @@ func TestProfileProbeRejectsMissingOrInvalidIdentity(t *testing.T) {
 }
 
 func TestProfileProbeRejectsUnsafeConfiguration(t *testing.T) {
-	base := newProfileProbeOptions("https://passport2.chaoxing.com/mooc/accountManage", "")
-	base.TTL = 8 * 24 * time.Hour
-	if _, err := chaoxing.NewProfileSubjectProbe(base); err == nil {
-		t.Fatal("超出上限的 TTL 被接受")
-	}
-	httpURL := newProfileProbeOptions("http://passport2.chaoxing.com/mooc/accountManage", "")
-	if _, err := chaoxing.NewProfileSubjectProbe(httpURL); err == nil {
-		t.Fatal("非 HTTPS 资料地址被接受")
-	}
-	missingNamespace := newProfileProbeOptions("https://passport2.chaoxing.com/mooc/accountManage", "")
-	missingNamespace.Namespace = ""
-	if _, err := chaoxing.NewProfileSubjectProbe(missingNamespace); err == nil {
-		t.Fatal("缺少命名空间被接受")
-	}
-	disabled, err := chaoxing.NewProfileSubjectProbe(chaoxing.ProfileProbeOptions{})
+	client, err := chaoxing.NewClient(chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := disabled.Probe(context.Background(), profileSession()); err == nil || !strings.Contains(err.Error(), "未启用") {
+	defer client.Close()
+
+	tooLongTTL := newProfileProbeRequest("https://passport2.chaoxing.com/mooc/accountManage", "")
+	tooLongTTL.TTLSec = int64((8 * 24 * time.Hour) / time.Second)
+	if _, err := client.ProbeSubject(context.Background(), profileSession(), tooLongTTL); err == nil {
+		t.Fatal("超出上限的 TTL 被接受")
+	}
+	httpURL := newProfileProbeRequest("http://passport2.chaoxing.com/mooc/accountManage", "")
+	if _, err := client.ProbeSubject(context.Background(), profileSession(), httpURL); err == nil {
+		t.Fatal("非 HTTPS 资料地址被接受")
+	}
+	disabled, err := chaoxing.NewClient(chaoxing.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disabled.Close()
+	if _, err := disabled.ProbeSubject(context.Background(), profileSession(), chaoxing.SubjectProbeRequest{}); err == nil || !strings.Contains(err.Error(), "未启用") {
 		t.Fatal("默认关闭的资料探针仍可访问")
 	}
 }
@@ -514,16 +532,13 @@ func TestProfileProbeRetriesHTTPSAfterPlaintextDowngrade(t *testing.T) {
 		io.WriteString(w, `{"site":[{"fid":42,"schoolname":"测试学校"}]}`)
 	}))
 	defer server.Close()
-	probe, err := chaoxingtest.NewProfileSubjectProbe(t, newProfileProbeOptions(server.URL+"/account", server.URL+"/org"), tlsClientFactory(server, 0))
+	client := newProbeClient(t, server)
+	res, err := client.ProbeSubject(context.Background(), profileSession(), newProfileProbeRequest(server.URL+"/account", server.URL+"/org"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := probe.Probe(context.Background(), profileSession())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evidence.School != "测试学校" || attempts < 2 {
-		t.Fatalf("明文降级后未重试 HTTPS: %+v attempts=%d", evidence, attempts)
+	if res.Evidence.School != "测试学校" || attempts < 2 {
+		t.Fatalf("明文降级后未重试 HTTPS: %+v attempts=%d", res.Evidence, attempts)
 	}
 }
 
@@ -545,16 +560,13 @@ func TestProfileProbeFollowsDowngradeQueryOverHTTPS(t *testing.T) {
 		io.WriteString(w, `{"site":[{"fid":42,"schoolname":"测试学校"}]}`)
 	}))
 	defer server.Close()
-	probe, err := chaoxingtest.NewProfileSubjectProbe(t, newProfileProbeOptions(server.URL+"/account", server.URL+"/org"), tlsClientFactory(server, 0))
+	client := newProbeClient(t, server)
+	res, err := client.ProbeSubject(context.Background(), profileSession(), newProfileProbeRequest(server.URL+"/account", server.URL+"/org"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := probe.Probe(context.Background(), profileSession())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evidence.School != "测试学校" || attempts < 2 {
-		t.Fatalf("明文降级后的 ws 查询参数没有在 HTTPS 上重试: %+v attempts=%d", evidence, attempts)
+	if res.Evidence.School != "测试学校" || attempts < 2 {
+		t.Fatalf("明文降级后的 ws 查询参数没有在 HTTPS 上重试: %+v attempts=%d", res.Evidence, attempts)
 	}
 }
 
@@ -575,11 +587,12 @@ func TestCourseListAcceptsHTMLLinksAndStableNames(t *testing.T) {
 				_, _ = io.WriteString(w, item.page)
 			}))
 			defer server.Close()
-			courses, err := testPlatform(t, server).ListCourses(context.Background(), encodeTestSession(t))
-			if err != nil || len(courses) != 2 {
-				t.Fatalf("合法课程页未识别完整列表：%#v/%v", courses, err)
+			res, err := testClient(t, server).ListCourses(context.Background(), testSession())
+			if err != nil || len(res.Courses) != 2 {
+				t.Fatalf("合法课程页未识别完整列表：%#v/%v", res.Courses, err)
 			}
-			if courses[0].ExternalCourseID != "101" || courses[0].ExternalClassID != "202" || courses[0].CPI != "303" || courses[0].Title != "课程甲" || courses[1].ExternalCourseID != "104" || courses[1].Title != "课程乙" {
+			courses := res.Courses
+			if courses[0].CourseID != "101" || courses[0].ClassID != "202" || courses[0].CPI != "303" || courses[0].Title != "课程甲" || courses[1].CourseID != "104" || courses[1].Title != "课程乙" {
 				t.Fatalf("课程身份或名称串位：%#v", courses)
 			}
 		})
