@@ -1011,3 +1011,35 @@ func TestHTTPAndStdioConcurrentCreateAndCloseNoLeak(t *testing.T) {
 		t.Fatalf("stdio Close 后残留未关闭句柄: %d", remainingStdio)
 	}
 }
+
+func TestOpenAPISpecCoversAllHTTPRoutes(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "schema", "openapi-v1.yaml"))
+	if err != nil {
+		t.Fatalf("读取 schema/openapi-v1.yaml 失败: %v", err)
+	}
+	text := string(raw)
+	if !strings.HasPrefix(text, "openapi: 3.1.0\n") {
+		t.Fatalf("openapi-v1.yaml 缺少 openapi: 3.1.0 版本声明")
+	}
+	requiredRoutes := []string{
+		"  /healthz:\n    get:",
+		"  /v1/meta:\n    get:",
+		"  /v1/engines:\n    post:",
+		"  /v1/engines/{handle}:\n    delete:",
+		"  /v1/invoke:\n    post:",
+		"  /v1/cancel:\n    post:",
+		"  /v1/jobs:\n    post:",
+		"  /v1/jobs/{jobID}/events:\n    get:",
+		"  /v1/jobs/{jobID}/stream:\n    get:",
+	}
+	for _, route := range requiredRoutes {
+		if !strings.Contains(text, route) {
+			t.Fatalf("schema/openapi-v1.yaml 缺少路由契约声明:\n%s", route)
+		}
+	}
+	for _, marker := range []string{"BearerAuth", "Last-Event-ID", "text/event-stream", "event: truncated"} {
+		if !strings.Contains(text, marker) {
+			t.Fatalf("schema/openapi-v1.yaml 缺少关键契约说明 %q", marker)
+		}
+	}
+}

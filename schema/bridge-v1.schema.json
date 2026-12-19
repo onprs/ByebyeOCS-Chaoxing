@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/onprs/ByebyeOCS-Chaoxing/schema/bridge-v1.schema.json",
   "title": "ByebyeOCS-Chaoxing Bridge Protocol v1",
-  "description": "跨编程体系（Android gomobile、C-ABI FFI、stdio JSON-RPC、HTTP/SSE Sidecar）共享的 v1 命令、事件与宿主传输契约。",
+  "description": "跨编程体系（Android gomobile、C-ABI FFI、stdio JSON-RPC、HTTP/SSE Sidecar）共享的 v1 命令、事件、DTO 与宿主传输契约。",
   "type": "object",
   "$defs": {
     "FailureClass": {
@@ -139,6 +139,10 @@
         "job.course.discover"
       ]
     },
+    "EmptyParams": {
+      "type": ["object", "null"],
+      "additionalProperties": false
+    },
     "Cookie": {
       "type": "object",
       "required": ["name", "value", "domain", "path"],
@@ -162,6 +166,145 @@
         },
         "user_agent": { "type": "string" },
         "authorized_by_user": { "type": "boolean" }
+      }
+    },
+    "Credentials": {
+      "type": "object",
+      "required": ["account", "password"],
+      "properties": {
+        "school": { "type": "string" },
+        "account": { "type": "string" },
+        "password": { "type": "string" },
+        "verification": { "type": "string" }
+      }
+    },
+    "LoginResult": {
+      "type": "object",
+      "required": ["provider", "session"],
+      "properties": {
+        "provider": { "type": "string" },
+        "session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "JSONProbeSpec": {
+      "type": "object",
+      "required": ["namespace", "subject_path", "expires_at_path"],
+      "properties": {
+        "namespace": { "type": "string" },
+        "subject_path": { "type": "string" },
+        "expires_at_path": { "type": "string" },
+        "expires_at_format": { "type": "string", "enum": ["", "rfc3339", "unix", "unix_ms"] },
+        "display_name_path": { "type": "string" },
+        "school_path": { "type": "string" }
+      }
+    },
+    "SubjectProbeRequest": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["", "profile", "json"] },
+        "namespace": { "type": "string" },
+        "expected_namespace": { "type": "string" },
+        "evidence_ref": { "type": "string" },
+        "require_evidence_gate": { "type": "boolean" },
+        "account_url": { "type": "string", "format": "uri" },
+        "school_url": { "type": "string", "format": "uri" },
+        "ttl_sec": { "type": "integer", "minimum": 0 },
+        "json_endpoint": { "type": "string", "format": "uri" },
+        "json_method": { "type": "string" },
+        "json_spec": { "$ref": "#/$defs/JSONProbeSpec" }
+      }
+    },
+    "SubjectEvidence": {
+      "type": "object",
+      "required": ["namespace", "subject", "expires_at"],
+      "properties": {
+        "namespace": { "type": "string" },
+        "subject": { "type": "string" },
+        "display_name": { "type": "string" },
+        "school": { "type": "string" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "SubjectProbeResult": {
+      "type": "object",
+      "required": ["evidence", "updated_session"],
+      "properties": {
+        "evidence": { "$ref": "#/$defs/SubjectEvidence" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "VerifiedSubject": {
+      "type": "object",
+      "required": ["provider", "namespace", "subject", "display_name", "session", "expires_at"],
+      "properties": {
+        "provider": { "type": "string" },
+        "namespace": { "type": "string" },
+        "subject": { "type": "string" },
+        "display_name": { "type": "string" },
+        "school": { "type": "string" },
+        "session": { "$ref": "#/$defs/Session" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "PacingConfig": {
+      "type": "object",
+      "properties": {
+        "chapter_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "request_interval_ms": { "type": "integer", "minimum": 50 },
+        "request_interval_floor_ms": { "type": "integer", "minimum": 0 },
+        "max_chapters": { "type": "integer", "minimum": 1, "maximum": 1000 }
+      }
+    },
+    "ClientCapabilities": {
+      "type": "object",
+      "required": [
+        "adapter",
+        "provider",
+        "allow_login",
+        "allow_read",
+        "allow_execute",
+        "allow_submit_work",
+        "task_kinds",
+        "produces_media_evidence",
+        "read_requires_session"
+      ],
+      "properties": {
+        "adapter": { "type": "string" },
+        "provider": { "type": "string" },
+        "allow_login": { "type": "boolean" },
+        "allow_read": { "type": "boolean" },
+        "allow_execute": { "type": "boolean" },
+        "allow_submit_work": { "type": "boolean" },
+        "task_kinds": { "type": "array", "items": { "type": "string" } },
+        "produces_media_evidence": { "type": "boolean" },
+        "read_requires_session": { "type": "boolean" }
+      }
+    },
+    "ResourceCacheStats": {
+      "type": "object",
+      "required": ["hits", "misses"],
+      "properties": {
+        "hits": { "type": "integer", "minimum": 0 },
+        "misses": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ClientStats": {
+      "type": "object",
+      "required": ["current_request_interval_ms", "request_throttles", "request_count", "resource_cache"],
+      "properties": {
+        "current_request_interval_ms": { "type": "integer", "minimum": 0 },
+        "request_throttles": { "type": "integer", "minimum": 0 },
+        "request_count": { "type": "integer", "minimum": 0 },
+        "resource_cache": { "$ref": "#/$defs/ResourceCacheStats" }
+      }
+    },
+    "ResourceCacheEntry": {
+      "type": "object",
+      "required": ["key", "indexes", "expires_at"],
+      "properties": {
+        "key": { "type": "string" },
+        "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "expires_at": { "type": "string", "format": "date-time" }
       }
     },
     "EngineConfig": {
@@ -190,15 +333,7 @@
             "dns_servers": { "type": "array", "items": { "type": "string" } }
           }
         },
-        "pacing": {
-          "type": "object",
-          "properties": {
-            "chapter_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
-            "request_interval_ms": { "type": "integer", "minimum": 50 },
-            "request_interval_floor_ms": { "type": "integer", "minimum": 0 },
-            "max_chapters": { "type": "integer", "minimum": 1, "maximum": 1000 }
-          }
-        },
+        "pacing": { "$ref": "#/$defs/PacingConfig" },
         "execution": {
           "type": "object",
           "properties": {
@@ -255,6 +390,29 @@
         "body": { "type": "string", "contentEncoding": "base64" }
       }
     },
+    "Course": {
+      "type": "object",
+      "required": ["course_id", "class_id", "cpi", "cover_known"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "class_id": { "type": "string" },
+        "cpi": { "type": "string" },
+        "title": { "type": "string" },
+        "teacher": { "type": "string" },
+        "term": { "type": "string" },
+        "cover_url": { "type": "string" },
+        "cover_known": { "type": "boolean" },
+        "platform_state": { "type": "string" }
+      }
+    },
+    "CourseListResult": {
+      "type": "object",
+      "required": ["courses", "updated_session"],
+      "properties": {
+        "courses": { "type": "array", "items": { "$ref": "#/$defs/Course" } },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
     "CourseRef": {
       "type": "object",
       "required": ["course_id", "class_id", "cpi"],
@@ -263,6 +421,83 @@
         "class_id": { "type": "string" },
         "cpi": { "type": "string" },
         "cycle_key": { "type": "string" }
+      }
+    },
+    "Attachment": {
+      "type": "object",
+      "required": ["card_index", "object_id", "kind", "duration_seconds", "played_seconds", "passed", "passed_known", "sort_order"],
+      "properties": {
+        "card_index": { "type": "integer", "minimum": 0 },
+        "object_id": { "type": "string" },
+        "task_point_id": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "duration_seconds": { "type": "number" },
+        "played_seconds": { "type": "number" },
+        "passed": { "type": "boolean" },
+        "passed_known": { "type": "boolean" },
+        "sort_order": { "type": "integer" },
+        "progress_checked_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Chapter": {
+      "type": "object",
+      "required": ["chapter_id", "is_group", "closed", "sort_order"],
+      "properties": {
+        "chapter_id": { "type": "string" },
+        "parent_chapter_id": { "type": "string" },
+        "number": { "type": "string" },
+        "is_group": { "type": "boolean" },
+        "closed": { "type": "boolean" },
+        "title": { "type": "string" },
+        "sort_order": { "type": "integer" },
+        "attachments": { "type": "array", "items": { "$ref": "#/$defs/Attachment" } }
+      }
+    },
+    "CourseCatalog": {
+      "type": "object",
+      "required": ["chapters"],
+      "properties": {
+        "chapters": { "type": "array", "items": { "$ref": "#/$defs/Chapter" } },
+        "pending": { "type": "object", "additionalProperties": { "type": "integer" } }
+      }
+    },
+    "CourseSnapshot": {
+      "type": "object",
+      "required": ["course", "adapter", "chapters", "skipped_attachments", "platform_modified_at", "updated_session"],
+      "properties": {
+        "course": { "$ref": "#/$defs/CourseRef" },
+        "title": { "type": "string" },
+        "teacher": { "type": "string" },
+        "term": { "type": "string" },
+        "adapter": { "type": "string" },
+        "chapters": { "type": "array", "items": { "$ref": "#/$defs/Chapter" } },
+        "skipped_attachments": { "type": "integer", "minimum": 0 },
+        "platform_modified_at": { "type": "integer" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "CourseStructureHint": {
+      "type": "object",
+      "required": ["modified_at", "indexes"],
+      "properties": {
+        "modified_at": { "type": "integer" },
+        "indexes": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+        }
+      }
+    },
+    "CardPage": {
+      "type": "object",
+      "required": ["card_index", "attachments", "skipped", "modified_at", "empty"],
+      "properties": {
+        "card_index": { "type": "integer", "minimum": 0 },
+        "attachments": { "type": "array", "items": { "$ref": "#/$defs/Attachment" } },
+        "skipped": { "type": "integer", "minimum": 0 },
+        "modified_at": { "type": "integer" },
+        "empty": { "type": "boolean" },
+        "defaults": { "type": "object" }
       }
     },
     "TaskRef": {
@@ -274,6 +509,48 @@
         "chapter_id": { "type": "string" },
         "object_id": { "type": "string" },
         "task_point_id": { "type": "string" }
+      }
+    },
+    "TaskCheck": {
+      "type": "object",
+      "required": ["status", "passed", "checked_at", "source"],
+      "properties": {
+        "status": { "type": "string", "enum": ["confirmed", "unconfirmed", "unknown"] },
+        "passed": { "type": "boolean" },
+        "checked_at": { "type": "string", "format": "date-time" },
+        "source": { "type": "string" },
+        "play_time_seconds": { "type": "number" },
+        "note": { "type": "string" }
+      }
+    },
+    "TaskCheckResult": {
+      "type": "object",
+      "required": ["check", "updated_session"],
+      "properties": {
+        "check": { "$ref": "#/$defs/TaskCheck" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "Observation": {
+      "type": "object",
+      "required": ["source", "observed_at"],
+      "properties": {
+        "fraction": { "type": "number" },
+        "position_seconds": { "type": "number" },
+        "duration_seconds": { "type": "number" },
+        "source": { "type": "string" },
+        "observed_at": { "type": "string", "format": "date-time" },
+        "note": { "type": "string" }
+      }
+    },
+    "MediaEvidence": {
+      "type": "object",
+      "required": ["available"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "source": { "type": "string" },
+        "detail": { "type": "string" },
+        "observed_at": { "type": "string", "format": "date-time" }
       }
     },
     "MediaPlan": {
@@ -317,6 +594,141 @@
         "updated_session": { "$ref": "#/$defs/Session" }
       }
     },
+    "MediaStepResult": {
+      "type": "object",
+      "required": ["passed", "completed", "next_report_after_ms", "observation", "plan", "updated_session"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "completed": { "type": "boolean" },
+        "next_report_after_ms": { "type": "integer", "minimum": 0 },
+        "observation": { "$ref": "#/$defs/Observation" },
+        "plan": { "$ref": "#/$defs/MediaPlan" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "DocumentExecuteResult": {
+      "type": "object",
+      "required": ["completed", "observation", "media", "updated_session"],
+      "properties": {
+        "completed": { "type": "boolean" },
+        "observation": { "$ref": "#/$defs/Observation" },
+        "media": { "$ref": "#/$defs/MediaEvidence" },
+        "platform_completion": { "$ref": "#/$defs/TaskCheck" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "ExecutionResult": {
+      "type": "object",
+      "required": ["completed", "stop_acknowledged", "observation", "media", "updated_session"],
+      "properties": {
+        "completed": { "type": "boolean" },
+        "stop_acknowledged": { "type": "boolean" },
+        "observation": { "$ref": "#/$defs/Observation" },
+        "media": { "$ref": "#/$defs/MediaEvidence" },
+        "platform_completion": { "$ref": "#/$defs/TaskCheck" },
+        "plan": { "$ref": "#/$defs/MediaPlan" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "MediaEvent": {
+      "type": "object",
+      "required": ["type", "observation", "passed"],
+      "properties": {
+        "type": { "type": "string" },
+        "observation": { "$ref": "#/$defs/Observation" },
+        "passed": { "type": "boolean" },
+        "plan": { "$ref": "#/$defs/MediaPlan" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "WorkOption": {
+      "type": "object",
+      "required": ["label", "value", "text"],
+      "properties": {
+        "label": { "type": "string" },
+        "value": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "WorkImage": {
+      "type": "object",
+      "required": ["id", "mime_type", "base64"],
+      "properties": {
+        "id": { "type": "string" },
+        "mime_type": { "type": "string" },
+        "base64": { "type": "string", "contentEncoding": "base64" }
+      }
+    },
+    "WorkAudio": {
+      "type": "object",
+      "required": ["id", "mime_type", "base64"],
+      "properties": {
+        "id": { "type": "string" },
+        "mime_type": { "type": "string" },
+        "base64": { "type": "string", "contentEncoding": "base64" }
+      }
+    },
+    "WorkQuestion": {
+      "type": "object",
+      "required": ["id", "type", "title"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string" },
+        "title": { "type": "string" },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/WorkOption" } },
+        "blanks": { "type": "integer", "minimum": 0 },
+        "images": { "type": "array", "items": { "$ref": "#/$defs/WorkImage" } },
+        "audios": { "type": "array", "items": { "$ref": "#/$defs/WorkAudio" } }
+      }
+    },
+    "WorkSheet": {
+      "type": "object",
+      "required": ["fingerprint", "submitted"],
+      "properties": {
+        "fingerprint": { "type": "string" },
+        "questions": { "type": "array", "items": { "$ref": "#/$defs/WorkQuestion" } },
+        "submitted": { "type": "boolean" }
+      }
+    },
+    "WorkAnswer": {
+      "type": "object",
+      "required": ["question_id", "values"],
+      "properties": {
+        "question_id": { "type": "string" },
+        "values": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "WorkSubmission": {
+      "type": "object",
+      "required": ["accepted", "already_submitted"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "already_submitted": { "type": "boolean" }
+      }
+    },
+    "WorkJob": {
+      "type": "object",
+      "required": ["course_id", "class_id", "cpi", "knowledge_id", "object_id", "job_id", "work_id", "ktoken"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "class_id": { "type": "string" },
+        "cpi": { "type": "string" },
+        "knowledge_id": { "type": "string" },
+        "object_id": { "type": "string" },
+        "job_id": { "type": "string" },
+        "work_id": { "type": "string" },
+        "ktoken": { "type": "string" },
+        "enc": { "type": "string" }
+      }
+    },
+    "WorkReadResult": {
+      "type": "object",
+      "required": ["sheet", "updated_session"],
+      "properties": {
+        "sheet": { "$ref": "#/$defs/WorkSheet" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
     "WorkSubmissionPlan": {
       "type": "object",
       "required": ["endpoint", "fingerprint", "already_submitted", "updated_session"],
@@ -332,6 +744,108 @@
         "updated_session": { "$ref": "#/$defs/Session" }
       }
     },
+    "WorkSubmitResult": {
+      "type": "object",
+      "required": ["submission", "updated_session"],
+      "properties": {
+        "submission": { "$ref": "#/$defs/WorkSubmission" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "ParsedWorkPage": {
+      "type": "object",
+      "required": ["sheet", "job"],
+      "properties": {
+        "sheet": { "$ref": "#/$defs/WorkSheet" },
+        "form": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "job": { "$ref": "#/$defs/WorkJob" },
+        "questions": { "type": "array", "items": { "type": "object" } },
+        "submitted_reason": { "type": "string" }
+      }
+    },
+    "SecretFontStatus": {
+      "type": "object",
+      "required": ["embedded", "default_loaded"],
+      "properties": {
+        "embedded": { "type": "boolean" },
+        "default_loaded": { "type": "boolean" },
+        "default_entry_count": { "type": "integer", "minimum": 0 },
+        "default_byte_size": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HTMLDecodeResult": {
+      "type": "object",
+      "required": ["html", "visible_text", "had_font", "resolved_count", "empty_count"],
+      "properties": {
+        "html": { "type": "string" },
+        "visible_text": { "type": "string" },
+        "had_font": { "type": "boolean" },
+        "resolved_count": { "type": "integer", "minimum": 0 },
+        "empty_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HTMLInputParams": {
+      "type": "object",
+      "properties": {
+        "html": { "type": "string" },
+        "html_base64": { "type": "string", "contentEncoding": "base64" }
+      }
+    },
+    "CoverImageData": {
+      "type": "object",
+      "required": ["mime_type", "base64"],
+      "properties": {
+        "mime_type": { "type": "string" },
+        "base64": { "type": "string", "contentEncoding": "base64" }
+      }
+    },
+    "ProgressSignParams": {
+      "type": "object",
+      "required": ["course_id", "class_id", "user_id", "task_point_id", "object_id", "position_sec", "duration_sec", "event", "other_info", "rt", "media_type"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "class_id": { "type": "string" },
+        "user_id": { "type": "string" },
+        "task_point_id": { "type": "string" },
+        "object_id": { "type": "string" },
+        "position_sec": { "type": "integer", "minimum": 0 },
+        "duration_sec": { "type": "integer", "minimum": 1 },
+        "event": { "type": "integer" },
+        "other_info": { "type": "string" },
+        "rt": { "type": "string" },
+        "media_type": { "type": "string", "enum": ["Video", "Audio"] },
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "att_duration": { "type": "string" },
+        "att_duration_enc": { "type": "string" },
+        "video_face_capture_enc": { "type": "string" },
+        "engine_info": { "type": "boolean" },
+        "report_url": { "type": "string" }
+      }
+    },
+    "ProgressSignResult": {
+      "type": "object",
+      "required": ["enc", "query"],
+      "properties": {
+        "enc": { "type": "string" },
+        "query": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "url": { "type": "string" }
+      }
+    },
+    "JobStartResult": {
+      "type": "object",
+      "required": ["job_id", "method", "started_at"],
+      "properties": {
+        "job_id": { "type": "string" },
+        "method": { "$ref": "#/$defs/JobMethodName" },
+        "started_at": { "type": "string", "format": "date-time" }
+      }
+    },
     "JobEvent": {
       "type": "object",
       "required": ["seq", "job_id", "method", "type", "timestamp"],
@@ -345,7 +859,8 @@
         },
         "timestamp": { "type": "string", "format": "date-time" },
         "payload": {},
-        "error": { "$ref": "#/$defs/Error" }
+        "error": { "$ref": "#/$defs/Error" },
+        "handle": { "type": "integer", "minimum": 1, "description": "仅在 stdio 多引擎 bridge.event 推送中附带的来源引擎句柄。" }
       }
     },
     "JobPollResult": {
@@ -365,6 +880,592 @@
         "events": {
           "type": "array",
           "items": { "$ref": "#/$defs/JobEvent" }
+        }
+      }
+    },
+    "MethodSchemas": {
+      "type": "object",
+      "description": "全部 37 个同步/分步命令的入参（params）与成功返回（result）结构定义。",
+      "properties": {
+        "meta.info": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/EmptyParams" },
+            "result": {
+              "type": "object",
+              "required": ["schema_version", "provider", "adapter", "methods", "job_methods", "secretfont_status"],
+              "properties": {
+                "schema_version": { "const": "v1" },
+                "provider": { "type": "string" },
+                "adapter": { "type": "string" },
+                "methods": { "type": "array", "items": { "$ref": "#/$defs/MethodName" } },
+                "job_methods": { "type": "array", "items": { "$ref": "#/$defs/JobMethodName" } },
+                "secretfont_status": { "$ref": "#/$defs/SecretFontStatus" }
+              }
+            }
+          }
+        },
+        "engine.capabilities": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/EmptyParams" },
+            "result": { "$ref": "#/$defs/ClientCapabilities" }
+          }
+        },
+        "engine.stats": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/EmptyParams" },
+            "result": { "$ref": "#/$defs/ClientStats" }
+          }
+        },
+        "engine.update_pacing": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/PacingConfig" },
+            "result": { "$ref": "#/$defs/ClientStats" }
+          }
+        },
+        "cache.export": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/EmptyParams" },
+            "result": {
+              "type": "object",
+              "required": ["entries"],
+              "properties": {
+                "entries": { "type": "array", "items": { "$ref": "#/$defs/ResourceCacheEntry" } }
+              }
+            }
+          }
+        },
+        "cache.import": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["entries"],
+              "properties": {
+                "entries": { "type": "array", "items": { "$ref": "#/$defs/ResourceCacheEntry" } }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["imported"],
+              "properties": {
+                "imported": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "auth.login": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/Credentials" },
+            "result": { "$ref": "#/$defs/LoginResult" }
+          }
+        },
+        "auth.probe_subject": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "probe": { "$ref": "#/$defs/SubjectProbeRequest" }
+              }
+            },
+            "result": { "$ref": "#/$defs/SubjectProbeResult" }
+          }
+        },
+        "auth.login_and_verify": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["credentials"],
+              "properties": {
+                "credentials": { "$ref": "#/$defs/Credentials" },
+                "probe": { "$ref": "#/$defs/SubjectProbeRequest" }
+              }
+            },
+            "result": { "$ref": "#/$defs/VerifiedSubject" }
+          }
+        },
+        "session.encode": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["raw_json", "session"],
+              "properties": {
+                "raw_json": { "type": "string" },
+                "session": { "$ref": "#/$defs/Session" }
+              }
+            }
+          }
+        },
+        "session.decode": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "raw_json": { "type": "string" },
+                "raw_base64": { "type": "string", "contentEncoding": "base64" }
+              }
+            },
+            "result": { "$ref": "#/$defs/Session" }
+          }
+        },
+        "course.list": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" }
+              }
+            },
+            "result": { "$ref": "#/$defs/CourseListResult" }
+          }
+        },
+        "course.discover": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "course"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "course": { "$ref": "#/$defs/CourseRef" },
+                "hint": { "$ref": "#/$defs/CourseStructureHint" }
+              }
+            },
+            "result": { "$ref": "#/$defs/CourseSnapshot" }
+          }
+        },
+        "course.cover": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["url"],
+              "properties": {
+                "url": { "type": "string", "format": "uri" }
+              }
+            },
+            "result": { "$ref": "#/$defs/CoverImageData" }
+          }
+        },
+        "task.check": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" }
+              }
+            },
+            "result": { "$ref": "#/$defs/TaskCheckResult" }
+          }
+        },
+        "media.prepare": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" },
+                "task_kind": { "type": "string", "enum": ["", "video", "audio"] },
+                "media_duration_seconds": { "type": "number", "minimum": 0 }
+              }
+            },
+            "result": { "$ref": "#/$defs/MediaPlan" }
+          }
+        },
+        "media.step": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "plan", "event"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "plan": { "$ref": "#/$defs/MediaPlan" },
+                "position_sec": { "type": "integer", "minimum": 0 },
+                "event": { "type": "integer", "enum": [0, 3, 4] }
+              }
+            },
+            "result": { "$ref": "#/$defs/MediaStepResult" }
+          }
+        },
+        "document.execute": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" }
+              }
+            },
+            "result": { "$ref": "#/$defs/DocumentExecuteResult" }
+          }
+        },
+        "work.read": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" },
+                "skip_media": { "type": "boolean" }
+              }
+            },
+            "result": { "$ref": "#/$defs/WorkReadResult" }
+          }
+        },
+        "work.map_answer": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["question", "raw"],
+              "properties": {
+                "question": { "$ref": "#/$defs/WorkQuestion" },
+                "raw": { "type": "string" }
+              }
+            },
+            "result": { "$ref": "#/$defs/WorkAnswer" }
+          }
+        },
+        "work.prepare_submit": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task", "fingerprint", "answers"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" },
+                "fingerprint": { "type": "string" },
+                "answers": { "type": "array", "items": { "$ref": "#/$defs/WorkAnswer" } }
+              }
+            },
+            "result": { "$ref": "#/$defs/WorkSubmissionPlan" }
+          }
+        },
+        "work.commit_submit": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "plan"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "plan": { "$ref": "#/$defs/WorkSubmissionPlan" }
+              }
+            },
+            "result": { "$ref": "#/$defs/WorkSubmitResult" }
+          }
+        },
+        "work.submit": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task", "fingerprint", "answers"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" },
+                "fingerprint": { "type": "string" },
+                "answers": { "type": "array", "items": { "$ref": "#/$defs/WorkAnswer" } }
+              }
+            },
+            "result": { "$ref": "#/$defs/WorkSubmitResult" }
+          }
+        },
+        "offline.secretfont.status": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/EmptyParams" },
+            "result": {
+              "type": "object",
+              "required": ["embedded", "default_loaded", "engine_loaded"],
+              "properties": {
+                "embedded": { "type": "boolean" },
+                "default_loaded": { "type": "boolean" },
+                "default_entry_count": { "type": "integer", "minimum": 0 },
+                "default_byte_size": { "type": "integer", "minimum": 0 },
+                "engine_loaded": { "type": "boolean" },
+                "engine_entry_count": { "type": "integer", "minimum": 0 },
+                "engine_byte_size": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "offline.secretfont.load_ref": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "path": { "type": "string" },
+                "gzip_base64": { "type": "string", "contentEncoding": "base64" },
+                "scope": { "type": "string", "enum": ["", "engine", "default"] }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["entry_count", "byte_size"],
+              "properties": {
+                "entry_count": { "type": "integer", "minimum": 0 },
+                "byte_size": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "offline.secretfont.release_ref": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "scope": { "type": "string", "enum": ["", "engine", "default", "all"] }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["released"],
+              "properties": {
+                "released": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "offline.secretfont.decode_html": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/HTMLInputParams" },
+            "result": { "$ref": "#/$defs/HTMLDecodeResult" }
+          }
+        },
+        "offline.secretfont.decode_font": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["font_base64", "text"],
+              "properties": {
+                "font_base64": { "type": "string", "contentEncoding": "base64" },
+                "text": { "type": "string" }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["text", "resolved_count", "empty_count"],
+              "properties": {
+                "text": { "type": "string" },
+                "resolved_count": { "type": "integer", "minimum": 0 },
+                "empty_count": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "offline.secretfont.signatures": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/HTMLInputParams" },
+            "result": {
+              "type": "object",
+              "required": ["signatures"],
+              "properties": {
+                "signatures": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "offline.encrypt_login": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/Credentials" },
+            "result": {
+              "type": "object",
+              "required": ["fid", "uname", "password", "form"],
+              "properties": {
+                "fid": { "type": "string" },
+                "uname": { "type": "string" },
+                "password": { "type": "string" },
+                "form": {
+                  "type": "object",
+                  "additionalProperties": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "offline.sign_progress": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/ProgressSignParams" },
+            "result": { "$ref": "#/$defs/ProgressSignResult" }
+          }
+        },
+        "offline.parse.course_list": {
+          "type": "object",
+          "properties": {
+            "params": { "$ref": "#/$defs/HTMLInputParams" },
+            "result": {
+              "type": "object",
+              "required": ["courses"],
+              "properties": {
+                "courses": { "type": "array", "items": { "$ref": "#/$defs/Course" } }
+              }
+            }
+          }
+        },
+        "offline.parse.catalog": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["course"],
+              "properties": {
+                "html": { "type": "string" },
+                "html_base64": { "type": "string", "contentEncoding": "base64" },
+                "course": { "$ref": "#/$defs/CourseRef" },
+                "max_chapters": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "result": { "$ref": "#/$defs/CourseCatalog" }
+          }
+        },
+        "offline.parse.card_indexes": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["course", "chapter_id"],
+              "properties": {
+                "html": { "type": "string" },
+                "html_base64": { "type": "string", "contentEncoding": "base64" },
+                "course": { "$ref": "#/$defs/CourseRef" },
+                "chapter_id": { "type": "string" }
+              }
+            },
+            "result": {
+              "type": "object",
+              "required": ["indexes"],
+              "properties": {
+                "indexes": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+              }
+            }
+          }
+        },
+        "offline.parse.cards": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "properties": {
+                "html": { "type": "string" },
+                "html_base64": { "type": "string", "contentEncoding": "base64" },
+                "card_index": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "result": { "$ref": "#/$defs/CardPage" }
+          }
+        },
+        "offline.parse.work": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["job"],
+              "properties": {
+                "html": { "type": "string" },
+                "html_base64": { "type": "string", "contentEncoding": "base64" },
+                "base_url": { "type": "string" },
+                "job": { "$ref": "#/$defs/WorkJob" },
+                "encrypted": { "type": "boolean" },
+                "skip_form_verify": { "type": "boolean" }
+              }
+            },
+            "result": { "$ref": "#/$defs/ParsedWorkPage" }
+          }
+        },
+        "offline.normalize_cover": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["image_base64"],
+              "properties": {
+                "image_base64": { "type": "string", "contentEncoding": "base64" }
+              }
+            },
+            "result": { "$ref": "#/$defs/CoverImageData" }
+          }
+        }
+      }
+    },
+    "JobMethodSchemas": {
+      "type": "object",
+      "description": "全部后台托管异步任务方法的入参（params）、启动返回（start_result）与终态事件载荷（completed_payload）。",
+      "properties": {
+        "job.media.run": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "task"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "task": { "$ref": "#/$defs/TaskRef" },
+                "task_kind": { "type": "string", "enum": ["", "video", "audio"] },
+                "media_duration_seconds": { "type": "number", "minimum": 0 }
+              }
+            },
+            "start_result": { "$ref": "#/$defs/JobStartResult" },
+            "observation_payload": { "$ref": "#/$defs/MediaEvent" },
+            "completed_payload": { "$ref": "#/$defs/ExecutionResult" }
+          }
+        },
+        "job.course.discover": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object",
+              "required": ["session", "course"],
+              "properties": {
+                "session": { "$ref": "#/$defs/Session" },
+                "course": { "$ref": "#/$defs/CourseRef" },
+                "hint": { "$ref": "#/$defs/CourseStructureHint" }
+              }
+            },
+            "start_result": { "$ref": "#/$defs/JobStartResult" },
+            "completed_payload": { "$ref": "#/$defs/CourseSnapshot" }
+          }
         }
       }
     }

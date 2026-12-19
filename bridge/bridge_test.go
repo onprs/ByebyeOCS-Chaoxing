@@ -226,6 +226,67 @@ func TestBridgeSchemaMatchesImplementation(t *testing.T) {
 		protocol.CodeInternal,
 	}
 	assertSetEqual("ErrorCode", doc.Defs["ErrorCode"].Enum, wantCodes)
+
+	var fullDoc struct {
+		Defs map[string]any `json:"$defs"`
+	}
+	if err := json.Unmarshal(raw, &fullDoc); err != nil {
+		t.Fatalf("解析完整 schema 失败: %v", err)
+	}
+
+	// 1. 校验每个 $ref 均指向已存在的 $defs 定义，防止断链。
+	var checkRefs func(node any)
+	checkRefs = func(node any) {
+		switch v := node.(type) {
+		case map[string]any:
+			if ref, ok := v["$ref"].(string); ok {
+				if !strings.HasPrefix(ref, "#/$defs/") {
+					t.Errorf("不支持的外部或相对 $ref: %s", ref)
+				} else {
+					target := strings.TrimPrefix(ref, "#/$defs/")
+					if _, exists := fullDoc.Defs[target]; !exists {
+						t.Errorf("悬空 $ref 目标不存在: %s", ref)
+					}
+				}
+			}
+			for _, child := range v {
+				checkRefs(child)
+			}
+		case []any:
+			for _, item := range v {
+				checkRefs(item)
+			}
+		}
+	}
+	checkRefs(fullDoc.Defs)
+
+	// 2. 校验 MethodSchemas 覆盖全部 37 个同步方法且均含 params 与 result。
+	methodSchemas, _ := fullDoc.Defs["MethodSchemas"].(map[string]any)
+	methodProps, _ := methodSchemas["properties"].(map[string]any)
+	schemaMethods := make([]string, 0, len(methodProps))
+	for name, entry := range methodProps {
+		schemaMethods = append(schemaMethods, name)
+		spec, _ := entry.(map[string]any)
+		props, _ := spec["properties"].(map[string]any)
+		if props["params"] == nil || props["result"] == nil {
+			t.Errorf("MethodSchemas[%s] 缺少 params 或 result 定义", name)
+		}
+	}
+	assertSetEqual("MethodSchemas", schemaMethods, bridge.SupportedMethods())
+
+	// 3. 校验 JobMethodSchemas 覆盖全部后台任务方法且均含 params、start_result 与 completed_payload。
+	jobSchemas, _ := fullDoc.Defs["JobMethodSchemas"].(map[string]any)
+	jobProps, _ := jobSchemas["properties"].(map[string]any)
+	schemaJobs := make([]string, 0, len(jobProps))
+	for name, entry := range jobProps {
+		schemaJobs = append(schemaJobs, name)
+		spec, _ := entry.(map[string]any)
+		props, _ := spec["properties"].(map[string]any)
+		if props["params"] == nil || props["start_result"] == nil || props["completed_payload"] == nil {
+			t.Errorf("JobMethodSchemas[%s] 缺少 params / start_result / completed_payload 定义", name)
+		}
+	}
+	assertSetEqual("JobMethodSchemas", schemaJobs, bridge.SupportedJobMethods())
 }
 
 func TestBridgeRegistryAndHostTransportEndToEnd(t *testing.T) {

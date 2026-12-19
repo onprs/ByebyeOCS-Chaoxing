@@ -1,0 +1,415 @@
+openapi: 3.1.0
+info:
+  title: ByebyeOCS-Chaoxing Sidecar Bridge API
+  version: v1
+  description: |
+    `chaoxing-bridge serve` 提供的本地 HTTP / Unix Domain Socket REST + SSE 跨语言桥接契约。
+    所有业务命令方法与数据结构均与 `schema/bridge-v1.schema.json` 完全一致。
+servers:
+  - url: http://127.0.0.1:18765
+    description: 默认本地回环监听地址（非回环地址必须启用 Bearer Token）
+security:
+  - BearerAuth: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: 服务存活探针（无需鉴权）
+      security: []
+      responses:
+        "200":
+          description: 服务正常
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+  /v1/meta:
+    get:
+      operationId: getMeta
+      summary: 获取桥接契约版本、全部支持的方法列表与密文字体参考库状态
+      responses:
+        "200":
+          description: 元信息信封
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/engines:
+    post:
+      operationId: createEngine
+      summary: 按独立配置创建新的隔离协议引擎实例并返回整数句柄
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: 与 bridge-v1.schema.json 中的 EngineConfig 结构一致；传空或 {} 使用默认安全配置。
+      responses:
+        "200":
+          description: 创建成功，data 包含 handle 字段
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EngineCreatedEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/engines/{handle}:
+    delete:
+      operationId: closeEngine
+      summary: 关闭并释放指定引擎实例（禁止关闭 Sidecar 默认引擎句柄）
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: 关闭结果信封（句柄不存在时返回 ok=false 与 bridge.handle_not_found）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/invoke:
+    post:
+      operationId: invokeCommand
+      summary: 执行单次同步、分步或离线命令；客户端断开连接将即时取消底层请求
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InvokeRequest"
+      responses:
+        "200":
+          description: 标准 v1 业务信封（业务错误体现在 ok=false 与 error 字段）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/cancel:
+    post:
+      operationId: cancelExecution
+      summary: 按 call_id 或 job_id 取消在途调用或后台托管任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CancelRequest"
+      responses:
+        "200":
+          description: 取消结果信封
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/jobs:
+    post:
+      operationId: startJob
+      summary: 启动后台托管异步任务（如 job.media.run / job.course.discover），立即返回 job_id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartJobRequest"
+      responses:
+        "200":
+          description: 任务启动信封，data 符合 JobStartResult
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /v1/jobs/{jobID}/events:
+    get:
+      operationId: pollJobEvents
+      summary: 长轮询拉取后台任务增量事件，附带环形缓冲截断信号（truncated / oldest_seq）
+      parameters:
+        - name: jobID
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: handle
+          in: query
+          required: false
+          description: 目标引擎句柄（省略或 0 表示默认引擎，不能为负数）
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: after_seq
+          in: query
+          required: false
+          description: 仅返回序号大于 after_seq 的增量事件
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: wait_ms
+          in: query
+          required: false
+          description: 无新事件时的最长等待毫秒数（上限 30000）
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            maximum: 30000
+      responses:
+        "200":
+          description: 增量事件轮询信封，data 符合 JobPollResult
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Envelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/jobs/{jobID}/stream:
+    get:
+      operationId: streamJobEvents
+      summary: 通过 SSE（Server-Sent Events）实时流式订阅后台任务事件
+      description: |
+        支持标准 `Last-Event-ID` 请求头断连续传（未显式传 `after_seq` 查询参数时生效）。
+        事件类型包括 `started`、`observation`、`truncated`、`completed`、`failed`、`cancelled`，空闲期间周期性输出 `: keepalive` 心跳注释。
+        当早期事件已被环形缓冲裁切时，会先推送 `event: truncated`（载荷含 `job_id`、`oldest_seq`、`last_seq`）再推送保留事件。
+      parameters:
+        - name: jobID
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: handle
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: after_seq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: 标准 EventSource 重连续传序号，仅在未传 after_seq 时使用
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        "200":
+          description: SSE 事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: 可选访问令牌（通过 --token 或 CHAOXING_BRIDGE_TOKEN 配置；非回环监听时强制启用）
+  responses:
+    BadRequest:
+      description: 请求参数或 JSON 格式无效（未知字段、负数句柄或非法查询参数）
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Envelope"
+    Unauthorized:
+      description: 缺少或无效的 Bearer 访问令牌
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Envelope"
+    NotFound:
+      description: 指定的引擎句柄或后台任务不存在
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Envelope"
+    PayloadTooLarge:
+      description: 请求体超出 20 MiB 上限
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Envelope"
+    ServiceUnavailable:
+      description: 桥接服务正在关闭或已停止
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Envelope"
+  schemas:
+    Error:
+      type: object
+      required: [code, class, retryable, message]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+        class:
+          type: string
+          enum:
+            - transient
+            - rate_limited
+            - verification_required
+            - identity_invalid
+            - forbidden
+            - capability_missing
+            - invalid_task
+            - permanent
+            - answer_unavailable
+            - submission_unknown
+            - stopped
+            - cancelled
+            - platform_closed
+        retryable:
+          type: boolean
+        retry_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties:
+            type: string
+    Envelope:
+      type: object
+      required: [schema_version, ok]
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: v1
+        ok:
+          type: boolean
+        data: {}
+        error:
+          $ref: "#/components/schemas/Error"
+    EngineCreatedEnvelope:
+      type: object
+      required: [schema_version, ok]
+      additionalProperties: false
+      properties:
+        schema_version:
+          const: v1
+        ok:
+          type: boolean
+        data:
+          type: object
+          required: [handle]
+          properties:
+            handle:
+              type: integer
+              format: int64
+              minimum: 1
+        error:
+          $ref: "#/components/schemas/Error"
+    InvokeRequest:
+      type: object
+      required: [method]
+      additionalProperties: false
+      properties:
+        handle:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 目标引擎句柄；省略或 0 表示使用默认引擎
+        call_id:
+          type: string
+          description: 可选调用标识，传入后可通过 /v1/cancel 中断
+        method:
+          type: string
+          description: 参见 schema/bridge-v1.schema.json 中的 MethodName
+        params:
+          description: 参见 schema/bridge-v1.schema.json 中的 MethodSchemas
+    CancelRequest:
+      type: object
+      required: [id]
+      additionalProperties: false
+      properties:
+        handle:
+          type: integer
+          format: int64
+          minimum: 0
+        id:
+          type: string
+          description: 要取消的 call_id 或 job_id
+    StartJobRequest:
+      type: object
+      required: [method]
+      additionalProperties: false
+      properties:
+        handle:
+          type: integer
+          format: int64
+          minimum: 0
+        method:
+          type: string
+          enum: [job.media.run, job.course.discover]
+        params:
+          description: 参见 schema/bridge-v1.schema.json 中的 JobMethodSchemas
+    TruncatedEventData:
+      type: object
+      required: [job_id, oldest_seq, last_seq]
+      properties:
+        job_id:
+          type: string
+        oldest_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        last_seq:
+          type: integer
+          format: int64
+          minimum: 0
