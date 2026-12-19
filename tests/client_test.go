@@ -268,7 +268,7 @@ func TestRateLimiterSerializesConcurrentCallers(t *testing.T) {
 	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
 		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
 		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
-		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 60},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 60, RequestBurst: 1},
 		Endpoints:    chaoxing.Endpoints{CourseList: server.URL + "/courselist"},
 	}, server)
 	if err != nil {

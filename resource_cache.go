@@ -235,3 +235,36 @@ func (c *Client) reloadCardIndexes(ctx context.Context, key string, load func() 
 	}
 	return indexes, err
 }
+
+// seedCardIndexes 将经平台指纹校验有效的章节卡片页码回填至缓存，不覆盖尚未过期的现有条目。
+func (c *Client) seedCardIndexes(ctx context.Context, key string, indexes []int) {
+	if strings.TrimSpace(key) == "" || !validCardIndexes(indexes) {
+		return
+	}
+	now := c.now()
+	expires := now.Add(resourceCacheTTL)
+	cache := &c.resourceCache
+	cache.mu.Lock()
+	if cache.entries == nil {
+		cache.entries = map[string]cardLayout{}
+		cache.flights = map[string]chan struct{}{}
+	}
+	if existing, ok := cache.entries[key]; ok && now.Before(existing.expires) {
+		cache.mu.Unlock()
+		return
+	}
+	if len(cache.entries) >= resourceCacheLimit {
+		evictOldestCacheEntry(cache.entries, now)
+	}
+	copied := append([]int(nil), indexes...)
+	cache.entries[key] = cardLayout{
+		indexes: copied,
+		expires: expires,
+		usedAt:  now,
+	}
+	store := cache.store
+	cache.mu.Unlock()
+	if store != nil {
+		store.StoreCardIndexes(ctx, key, copied, expires)
+	}
+}

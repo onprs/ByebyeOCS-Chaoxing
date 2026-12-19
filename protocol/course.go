@@ -120,8 +120,7 @@ func CardsURL(baseCardsEndpoint string, course CourseRef, chapterID string, card
 // ParseCourseList 从课程列表 HTML 片段中离线提取全部课程条目与元数据。
 // normalizeCoverURL 为可选封面 URL 规范化/安全校验函数，为空时保留规范化后的原绝对 HTTPS 地址。
 func ParseCourseList(payload []byte, normalizeCoverURL func(string) string) ([]Course, error) {
-	page := string(payload)
-	links := courseLinkPattern.FindAllString(page, -1)
+	links := courseLinkPattern.FindAll(payload, -1)
 	if len(links) == 0 {
 		return nil, Fail(FailureCapabilityMissing, CodeParseUnrecognized, "课程列表结构未识别")
 	}
@@ -143,7 +142,7 @@ func ParseCourseList(payload []byte, normalizeCoverURL func(string) string) ([]C
 	seen := map[string]bool{}
 	courses := make([]Course, 0, len(links))
 	for _, link := range links {
-		parsed, err := url.Parse(html.UnescapeString(link))
+		parsed, err := url.Parse(html.UnescapeString(string(link)))
 		if err != nil {
 			return nil, Fail(FailureCapabilityMissing, CodeParseUnrecognized, "课程入口无法解析")
 		}
@@ -509,7 +508,7 @@ func catalogPendingCount(row *htmlx.Node) (int, bool) {
 
 // ParseChapterCardIndexes 从章节 studyAjax 页面中离线解析有效卡片页码列表。
 func ParseChapterCardIndexes(payload []byte, course CourseRef, chapterID string) ([]int, error) {
-	root, err := xhtml.Parse(strings.NewReader(string(payload)))
+	root, err := xhtml.Parse(bytes.NewReader(payload))
 	if err != nil {
 		return nil, Fail(FailureCapabilityMissing, CodeParseUnrecognized, "章节卡片目录无法读取")
 	}

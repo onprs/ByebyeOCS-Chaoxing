@@ -142,6 +142,7 @@ type Chapter struct {
 	Closed          bool         `json:"closed"`
 	Title           string       `json:"title,omitempty"`
 	SortOrder       int          `json:"sort_order"`
+	CardIndexes     []int        `json:"card_indexes,omitempty"`
 	Attachments     []Attachment `json:"attachments,omitempty"`
 }
 
@@ -168,6 +169,55 @@ type CourseSnapshot struct {
 type CourseStructureHint struct {
 	ModifiedAt int64            `json:"modified_at"`
 	Indexes    map[string][]int `json:"indexes"`
+}
+
+// StructureHint 从当前课程快照提取零误差结构指纹，可直接传入 DiscoverCourseWithHint 进行增量同步。
+// 保留无附件的空章节与完整卡片页码列表，避免下次同步被误判为结构变化。
+func (s CourseSnapshot) StructureHint() CourseStructureHint {
+	indexes := make(map[string][]int, len(s.Chapters))
+	for _, chapter := range s.Chapters {
+		if chapter.IsGroup || chapter.Closed || chapter.ChapterID == "" {
+			continue
+		}
+		if len(chapter.CardIndexes) > 0 {
+			indexes[chapter.ChapterID] = append([]int(nil), chapter.CardIndexes...)
+			continue
+		}
+		if len(chapter.Attachments) == 0 {
+			indexes[chapter.ChapterID] = []int{}
+			continue
+		}
+		seen := make(map[int]struct{}, len(chapter.Attachments))
+		cards := make([]int, 0, len(chapter.Attachments))
+		for _, att := range chapter.Attachments {
+			if att.CardIndex < 0 || att.CardIndex >= MaxChapterCards {
+				continue
+			}
+			if _, ok := seen[att.CardIndex]; ok {
+				continue
+			}
+			seen[att.CardIndex] = struct{}{}
+			cards = append(cards, att.CardIndex)
+		}
+		sortInts(cards)
+		indexes[chapter.ChapterID] = cards
+	}
+	return CourseStructureHint{
+		ModifiedAt: s.PlatformModifiedAt,
+		Indexes:    indexes,
+	}
+}
+
+func sortInts(items []int) {
+	for i := 1; i < len(items); i++ {
+		v := items[i]
+		j := i - 1
+		for j >= 0 && items[j] > v {
+			items[j+1] = items[j]
+			j--
+		}
+		items[j+1] = v
+	}
 }
 
 // TaskRef 是只读核验、音视频/文档执行与测验提交所需的稳定任务点引用。
@@ -429,6 +479,7 @@ type PacingConfig struct {
 	ChapterConcurrency     int   `json:"chapter_concurrency,omitempty"`
 	RequestIntervalMs      int64 `json:"request_interval_ms,omitempty"`
 	RequestIntervalFloorMs int64 `json:"request_interval_floor_ms,omitempty"`
+	RequestBurst           int   `json:"request_burst,omitempty"`
 	MaxChapters            int   `json:"max_chapters,omitempty"`
 }
 

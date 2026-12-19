@@ -166,6 +166,20 @@ func newHardenedHTTPTransport(netOpts protocol.NetworkOptions, allowTrustedAudio
 	allowedHosts := append([]string(nil), netOpts.AllowedHosts...)
 	allowPrivate := netOpts.AllowPrivateNetworks
 	allowFakeIP := netOpts.AllowFakeIP
+	dnsLookup := newDNSCache(resolver, 60*time.Second)
+
+	dialResolved := func(ctx context.Context, network, port string, addresses []netip.Addr) (net.Conn, bool) {
+		for _, addr := range addresses {
+			if !allowPrivate && !isAllowedAddress(addr, allowFakeIP) {
+				continue
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
+			if dialErr == nil {
+				return conn, true
+			}
+		}
+		return nil, false
+	}
 
 	directDial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, splitErr := net.SplitHostPort(address)
@@ -175,17 +189,20 @@ func newHardenedHTTPTransport(netOpts protocol.NetworkOptions, allowTrustedAudio
 		if !hostInAllowlist(host, allowedHosts) && !(allowTrustedAudio && protocol.IsTrustedWorkAudioHost(host)) {
 			return nil, errors.New("上游主机不在允许范围")
 		}
-		addresses, lookupErr := resolver.LookupNetIP(ctx, "ip", host)
+		addresses, fromCache, lookupErr := dnsLookup.lookup(ctx, host)
 		if lookupErr != nil || len(addresses) == 0 {
 			return nil, errors.New("无法解析上游主机")
 		}
-		for _, addr := range addresses {
-			if !allowPrivate && !isAllowedAddress(addr, allowFakeIP) {
-				continue
-			}
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.String(), port))
-			if dialErr == nil {
-				return conn, nil
+		if conn, ok := dialResolved(ctx, network, port, addresses); ok {
+			return conn, nil
+		}
+		if fromCache {
+			dnsLookup.invalidate(host)
+			fresh, _, retryErr := dnsLookup.lookup(ctx, host)
+			if retryErr == nil && len(fresh) > 0 {
+				if conn, ok := dialResolved(ctx, network, port, fresh); ok {
+					return conn, nil
+				}
 			}
 		}
 		return nil, errors.New("上游目标地址不可用")
@@ -195,9 +212,9 @@ func newHardenedHTTPTransport(netOpts protocol.NetworkOptions, allowTrustedAudio
 		return &http.Transport{
 			Proxy:                 proxyFn,
 			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          8,
-			MaxIdleConnsPerHost:   4,
-			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   protocol.MaxDiscoverConcurrency,
+			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 15 * time.Second,
 			TLSClientConfig:       tlsCfg.Clone(),
@@ -442,34 +459,226 @@ func (r *recordingJar) exportSession(userAgent string, authorized bool) protocol
 	}
 }
 
-// rateLimiter 实现进程内自适应上游节流与退避。
-type rateLimiter struct {
-	once sync.Once
-	gate chan struct{}
-	next time.Time
+const (
+	dnsCacheMaxEntries    = 256
+	rateLimiterMaxHosts   = 64
+	rateLimiterStreakStep = 16
+)
 
-	stateMu    sync.Mutex
-	configured time.Duration
-	current    time.Duration
-	streak     int64
-	throttled  int64
-	total      int64
+type dnsCacheEntry struct {
+	addrs   []netip.Addr
+	expires time.Time
+}
+
+type dnsCacheFlight struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
+type dnsCache struct {
+	resolver *net.Resolver
+	ttl      time.Duration
+	now      func() time.Time
+
+	mu      sync.Mutex
+	entries map[string]dnsCacheEntry
+	flights map[string]*dnsCacheFlight
+}
+
+func newDNSCache(resolver *net.Resolver, ttl time.Duration) *dnsCache {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	return &dnsCache{
+		resolver: resolver,
+		ttl:      ttl,
+		now:      time.Now,
+		entries:  map[string]dnsCacheEntry{},
+		flights:  map[string]*dnsCacheFlight{},
+	}
+}
+
+func (c *dnsCache) lookup(ctx context.Context, host string) ([]netip.Addr, bool, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr}, false, nil
+	}
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for {
+		now := c.now()
+		c.mu.Lock()
+		if entry, ok := c.entries[key]; ok && now.Before(entry.expires) {
+			copied := append([]netip.Addr(nil), entry.addrs...)
+			c.mu.Unlock()
+			return copied, true, nil
+		}
+		if flight, ok := c.flights[key]; ok {
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-flight.done:
+				if flight.err != nil {
+					return nil, false, flight.err
+				}
+				return append([]netip.Addr(nil), flight.addrs...), true, nil
+			}
+		}
+		flight := &dnsCacheFlight{done: make(chan struct{})}
+		c.flights[key] = flight
+		c.mu.Unlock()
+
+		// 使用独立后台解析协程，既避免单个慢请求取消连带中止同主机并发解析，又保证发起者可即时响应自身 ctx 取消。
+		go func(hostKey string, f *dnsCacheFlight) {
+			lookupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			addrs, err := c.resolver.LookupNetIP(lookupCtx, "ip", hostKey)
+			cancel()
+
+			f.addrs = append([]netip.Addr(nil), addrs...)
+			f.err = err
+
+			c.mu.Lock()
+			if err == nil && len(addrs) > 0 {
+				if len(c.entries) >= dnsCacheMaxEntries {
+					clear(c.entries)
+				}
+				c.entries[hostKey] = dnsCacheEntry{
+					addrs:   append([]netip.Addr(nil), addrs...),
+					expires: c.now().Add(c.ttl),
+				}
+			}
+			delete(c.flights, hostKey)
+			close(f.done)
+			c.mu.Unlock()
+		}(key, flight)
+
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-flight.done:
+			if flight.err != nil {
+				return nil, false, flight.err
+			}
+			return append([]netip.Addr(nil), flight.addrs...), false, nil
+		}
+	}
+}
+
+func (c *dnsCache) invalidate(host string) {
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
+// rateLimiter 实现基于 GCRA 平滑令牌桶的单主机自适应节流与退避。
+// burst == 1 时基于真实放行时刻串行推进，避免调度或时钟抖动压缩相邻请求间隔；
+// burst > 1 时采用无锁预约令牌桶支持平滑突发吞吐。
+type rateLimiter struct {
+	mu            sync.Mutex
+	serialGate    chan struct{}
+	tat           time.Time
+	cooldownUntil time.Time
+	configured    time.Duration
+	current       time.Duration
+	streak        int64
+	throttled     int64
+	total         int64
+}
+
+func (r *rateLimiter) gate() chan struct{} {
+	r.mu.Lock()
+	if r.serialGate == nil {
+		r.serialGate = make(chan struct{}, 1)
+	}
+	g := r.serialGate
+	r.mu.Unlock()
+	return g
 }
 
 func (r *rateLimiter) wait(ctx context.Context, interval, floor time.Duration) error {
-	r.once.Do(func() { r.gate = make(chan struct{}, 1) })
-	select {
-	case r.gate <- struct{}{}:
-		defer func() { <-r.gate }()
-	case <-ctx.Done():
-		return ctx.Err()
+	return r.waitBurst(ctx, interval, floor, 1)
+}
+
+func (r *rateLimiter) waitBurst(ctx context.Context, configured, configuredFloor time.Duration, burst int) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	interval = r.currentInterval(interval, floor)
-	if delay := time.Until(r.next); delay > 0 {
+	if burst <= 1 {
+		gate := r.gate()
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		r.mu.Lock()
+		interval := r.currentIntervalLocked(configured, configuredFloor)
+		target := r.tat
+		if r.cooldownUntil.After(target) {
+			target = r.cooldownUntil
+		}
+		r.mu.Unlock()
+
+		if delay := time.Until(target); delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		next := time.Now().Add(interval)
+		if r.cooldownUntil.After(next) {
+			next = r.cooldownUntil
+		}
+		r.tat = next
+		r.total++
+		r.mu.Unlock()
+		return nil
+	}
+
+	r.mu.Lock()
+	interval := r.currentIntervalLocked(configured, configuredFloor)
+	now := time.Now()
+	burstOffset := time.Duration(burst-1) * interval
+	earliest := now.Add(-burstOffset)
+	if r.tat.IsZero() || r.tat.Before(earliest) {
+		r.tat = earliest
+	}
+	if r.cooldownUntil.After(r.tat) {
+		r.tat = r.cooldownUntil
+	}
+	var delay time.Duration
+	if r.tat.After(now) {
+		delay = r.tat.Sub(now)
+	}
+	r.tat = r.tat.Add(interval)
+	r.mu.Unlock()
+
+	if delay > 0 {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
+			r.mu.Lock()
+			floorTime := time.Now()
+			if r.cooldownUntil.After(floorTime) {
+				floorTime = r.cooldownUntil
+			}
+			if r.tat.After(floorTime) {
+				if candidate := r.tat.Add(-interval); candidate.After(floorTime) {
+					r.tat = candidate
+				} else {
+					r.tat = floorTime
+				}
+			}
+			r.mu.Unlock()
 			return ctx.Err()
 		case <-timer.C:
 		}
@@ -477,28 +686,33 @@ func (r *rateLimiter) wait(ctx context.Context, interval, floor time.Duration) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.next = time.Now().Add(interval)
-	r.stateMu.Lock()
+	r.mu.Lock()
 	r.total++
-	r.stateMu.Unlock()
+	r.mu.Unlock()
 	return nil
 }
 
 func intervalBounds(configured, configuredFloor time.Duration) (time.Duration, time.Duration) {
+	if configured < time.Millisecond {
+		configured = time.Millisecond
+	}
 	floor := configuredFloor
 	if floor <= 0 {
-		floor = configured / 2
-		if floor < 60*time.Millisecond {
-			floor = 60 * time.Millisecond
+		floor = configured / 3
+		if floor < 10*time.Millisecond {
+			floor = 10 * time.Millisecond
 		}
 	}
-	if floor < 10*time.Millisecond {
-		floor = 10 * time.Millisecond
+	if floor < time.Millisecond {
+		floor = time.Millisecond
 	}
 	if floor > configured {
 		floor = configured
 	}
 	ceiling := configured * 4
+	if ceiling < 400*time.Millisecond {
+		ceiling = 400 * time.Millisecond
+	}
 	if ceiling > 1500*time.Millisecond {
 		ceiling = 1500 * time.Millisecond
 	}
@@ -508,32 +722,45 @@ func intervalBounds(configured, configuredFloor time.Duration) (time.Duration, t
 	return floor, ceiling
 }
 
-func (r *rateLimiter) currentInterval(configured, floor time.Duration) time.Duration {
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
+func (r *rateLimiter) currentIntervalLocked(configured, configuredFloor time.Duration) time.Duration {
+	if configured < time.Millisecond {
+		configured = time.Millisecond
+	}
 	if r.configured != configured || r.current <= 0 {
 		r.configured = configured
 		r.current = configured
 		r.streak = 0
+	}
+	floor, ceiling := intervalBounds(configured, configuredFloor)
+	if r.current < floor {
+		r.current = floor
+	} else if r.current > ceiling {
+		r.current = ceiling
 	}
 	return r.current
 }
 
+func (r *rateLimiter) currentInterval(configured, floor time.Duration) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.currentIntervalLocked(configured, floor)
+}
+
 func (r *rateLimiter) onSuccess(configured, configuredFloor time.Duration) {
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	if r.configured != configured || r.current <= 0 {
-		r.configured = configured
-		r.current = configured
-		r.streak = 0
-	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur := r.currentIntervalLocked(configured, configuredFloor)
 	r.streak++
-	if r.streak < 50 {
+	if r.streak < rateLimiterStreakStep {
 		return
 	}
 	r.streak = 0
 	floor, _ := intervalBounds(configured, configuredFloor)
-	next := r.current - r.current/10
+	step := cur * 15 / 100
+	if step < time.Millisecond {
+		step = time.Millisecond
+	}
+	next := cur - step
 	if next < floor {
 		next = floor
 	}
@@ -541,31 +768,109 @@ func (r *rateLimiter) onSuccess(configured, configuredFloor time.Duration) {
 }
 
 func (r *rateLimiter) onThrottle(configured, configuredFloor time.Duration) {
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	if r.configured != configured || r.current <= 0 {
-		r.configured = configured
-		r.current = configured
-	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur := r.currentIntervalLocked(configured, configuredFloor)
 	_, ceiling := intervalBounds(configured, configuredFloor)
-	next := r.current * 2
+	next := cur * 2
+	if next < configured {
+		next = configured
+	}
 	if next > ceiling {
 		next = ceiling
 	}
 	r.current = next
 	r.streak = 0
 	r.throttled++
+	// 遭遇限流时立即清空突发窗口，避免残余令牌继续冲击上游。
+	cooldownUntil := time.Now().Add(next)
+	if r.cooldownUntil.Before(cooldownUntil) {
+		r.cooldownUntil = cooldownUntil
+	}
+	if r.tat.Before(cooldownUntil) {
+		r.tat = cooldownUntil
+	}
 }
 
 func (r *rateLimiter) observe(configured, floor time.Duration) (interval time.Duration, throttles int64, total int64) {
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	if r.configured != configured || r.current <= 0 {
-		r.configured = configured
-		r.current = configured
-		r.streak = 0
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.currentIntervalLocked(configured, floor), r.throttled, r.total
+}
+
+// hostRateLimiter 按目标主机分桶隔离限流与退避状态，不同上游域名并发互不阻塞。
+type hostRateLimiter struct {
+	mu    sync.Mutex
+	hosts map[string]*rateLimiter
+}
+
+func newHostRateLimiter() *hostRateLimiter {
+	return &hostRateLimiter{hosts: map[string]*rateLimiter{}}
+}
+
+func (h *hostRateLimiter) bucket(host string) *rateLimiter {
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if key == "" {
+		key = "_default"
 	}
-	return r.current, r.throttled, r.total
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hosts == nil {
+		h.hosts = map[string]*rateLimiter{}
+	}
+	if existing, ok := h.hosts[key]; ok {
+		return existing
+	}
+	if len(h.hosts) >= rateLimiterMaxHosts {
+		if fallback, ok := h.hosts["_default"]; ok {
+			return fallback
+		}
+		fallback := &rateLimiter{}
+		h.hosts["_default"] = fallback
+		return fallback
+	}
+	created := &rateLimiter{}
+	h.hosts[key] = created
+	return created
+}
+
+func (h *hostRateLimiter) wait(ctx context.Context, host string, interval, floor time.Duration, burst int) error {
+	return h.bucket(host).waitBurst(ctx, interval, floor, burst)
+}
+
+func (h *hostRateLimiter) onSuccess(host string, configured, floor time.Duration) {
+	h.bucket(host).onSuccess(configured, floor)
+}
+
+func (h *hostRateLimiter) onThrottle(host string, configured, floor time.Duration) {
+	h.bucket(host).onThrottle(configured, floor)
+}
+
+func (h *hostRateLimiter) observe(configured, floor time.Duration) (interval time.Duration, throttles int64, total int64) {
+	h.mu.Lock()
+	if len(h.hosts) == 0 {
+		h.mu.Unlock()
+		return configured, 0, 0
+	}
+	buckets := make([]*rateLimiter, 0, len(h.hosts))
+	for _, b := range h.hosts {
+		buckets = append(buckets, b)
+	}
+	h.mu.Unlock()
+
+	var maxInterval time.Duration
+	for _, b := range buckets {
+		cur, th, tot := b.observe(configured, floor)
+		if cur > maxInterval {
+			maxInterval = cur
+		}
+		throttles += th
+		total += tot
+	}
+	if maxInterval <= 0 {
+		maxInterval = configured
+	}
+	return maxInterval, throttles, total
 }
 
 func requestFailure(err error, detail string) *protocol.Error {

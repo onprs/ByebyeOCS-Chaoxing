@@ -392,3 +392,60 @@ func TestWorkOfflineHelpersAndSubmittedMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestCourseSnapshotStructureHint(t *testing.T) {
+	snap := CourseSnapshot{
+		PlatformModifiedAt: 987654321,
+		Chapters: []Chapter{
+			{ChapterID: "group-1", IsGroup: true},
+			{ChapterID: "closed-1", Closed: true},
+			{ChapterID: "5001", CardIndexes: []int{0, 1, 2}, Attachments: []Attachment{{CardIndex: 0, ObjectID: "v1"}}},
+			{ChapterID: "5002", CardIndexes: nil, Attachments: []Attachment{{CardIndex: 2, ObjectID: "v2"}, {CardIndex: 0, ObjectID: "v0"}, {CardIndex: 2, ObjectID: "v2b"}}},
+			{ChapterID: "5003"},
+		},
+	}
+	hint := snap.StructureHint()
+	if hint.ModifiedAt != 987654321 {
+		t.Fatalf("ModifiedAt 不匹配: %d", hint.ModifiedAt)
+	}
+	want := map[string][]int{
+		"5001": {0, 1, 2},
+		"5002": {0, 2},
+		"5003": {},
+	}
+	if !reflect.DeepEqual(hint.Indexes, want) {
+		t.Fatalf("StructureHint 结果不匹配: got=%+v want=%+v", hint.Indexes, want)
+	}
+	// 确认返回切片独立拷贝，修改 hint 不会污染原快照。
+	hint.Indexes["5001"][0] = 99
+	if snap.Chapters[2].CardIndexes[0] != 0 {
+		t.Fatal("StructureHint 未隔离 CardIndexes 底层切片")
+	}
+}
+
+func BenchmarkParseCourseCatalog(b *testing.B) {
+	payload, err := os.ReadFile(filepath.Join("..", "testdata", "course_catalog.html"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	course := CourseRef{CourseID: "101", ClassID: "202", CPI: "303"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := ParseCourseCatalog(payload, course, 300); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseChapterCardIndexes(b *testing.B) {
+	payload := []byte(`<div id="prev_tab"><ul class="prev_ul"><li cardid="1">卡0</li><li cardid="2">卡1</li><li cardid="3">卡2</li></ul></div><input id="cardcount" value="2">`)
+	course := CourseRef{CourseID: "101", ClassID: "202", CPI: "303"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := ParseChapterCardIndexes(payload, course, "5001"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	chaoxing "github.com/onprs/ByebyeOCS-Chaoxing"
+	"github.com/onprs/ByebyeOCS-Chaoxing/chaoxingtest"
 )
 
 type cachedLayout struct {
@@ -215,9 +216,9 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 		t.Fatalf("首次发现请求数不符：study=%d cards=%d", studyCalls.Load(), cardCalls.Load())
 	}
 
-	hint := chaoxing.CourseStructureHint{
-		ModifiedAt: first.PlatformModifiedAt,
-		Indexes:    map[string][]int{"5001": {0}, "5002": {0}},
+	hint := first.StructureHint()
+	if hint.ModifiedAt != 123 || !reflect.DeepEqual(hint.Indexes, map[string][]int{"5001": {0}, "5002": {0}}) {
+		t.Fatalf("StructureHint 导出不准确：%+v", hint)
 	}
 	second, err := client.DiscoverCourseWithHint(context.Background(), session, ref, hint)
 	if err != nil {
@@ -233,8 +234,10 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 		t.Fatalf("指纹命中没有按已知页码读取卡片：%d", cardCalls.Load())
 	}
 
-	// 平台时间戳变化：必须退回完整发现，重新枚举页码。
+	// 平台时间戳变化：必须退回完整发现，重新枚举页码，但不得重复拉取目录或重复拉取已探测的最新首张卡片。
 	modified.Store(456)
+	catalogBeforeChange := catalogCalls.Load()
+	cardsBeforeChange := cardCalls.Load()
 	third, err := client.DiscoverCourseWithHint(context.Background(), session, ref, hint)
 	if err != nil {
 		t.Fatal(err)
@@ -245,15 +248,25 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 	if studyCalls.Load() != 4 {
 		t.Fatalf("指纹变化后没有重新枚举页码：%d", studyCalls.Load())
 	}
+	if catalogCalls.Load()-catalogBeforeChange != 1 {
+		t.Fatalf("指纹变化回退不应重复请求目录：delta=%d", catalogCalls.Load()-catalogBeforeChange)
+	}
+	if cardCalls.Load()-cardsBeforeChange != 2 {
+		t.Fatalf("指纹变化回退未复用探测卡片，导致重复请求卡片：delta=%d", cardCalls.Load()-cardsBeforeChange)
+	}
 
-	// 出现新章节（指纹缺键）：退回完整发现。
+	// 出现新章节（指纹缺键）：复用已拉目录并退回完整发现。
 	modified.Store(456)
+	catalogBeforeMissing := catalogCalls.Load()
 	missing := chaoxing.CourseStructureHint{ModifiedAt: 456, Indexes: map[string][]int{"5001": {0}}}
 	if _, err := client.DiscoverCourseWithHint(context.Background(), session, ref, missing); err != nil {
 		t.Fatal(err)
 	}
 	if studyCalls.Load() != 6 {
 		t.Fatalf("新章节没有触发完整发现：%d", studyCalls.Load())
+	}
+	if catalogCalls.Load()-catalogBeforeMissing != 1 {
+		t.Fatalf("新章节回退不应重复请求目录：delta=%d", catalogCalls.Load()-catalogBeforeMissing)
 	}
 
 	// 已知但无附件的章节用空列表表示，不应被当成新章节。
@@ -268,6 +281,19 @@ func TestDiscoverCourseWithStructureHint(t *testing.T) {
 	}
 	if studyCalls.Load() != before {
 		t.Fatalf("空章节被误判为新章节：%d", studyCalls.Load()-before)
+	}
+
+	// 新客户端仅通过 Hint 命中成功后，应顺带回填资源缓存，使后续普通 DiscoverCourse 同样跳过 /study。
+	freshClient := testClientWithStudy(t, server, server.URL+"/study")
+	studyBeforeSeed := studyCalls.Load()
+	if _, err := freshClient.DiscoverCourseWithHint(context.Background(), session, ref, third.StructureHint()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := freshClient.DiscoverCourse(context.Background(), session, ref); err != nil {
+		t.Fatal(err)
+	}
+	if studyCalls.Load() != studyBeforeSeed {
+		t.Fatalf("Hint 命中后未回填卡片页码缓存：studyDelta=%d", studyCalls.Load()-studyBeforeSeed)
 	}
 }
 
@@ -421,7 +447,20 @@ func TestDiscoveryBoundsConcurrencyAndKeepsOrder(t *testing.T) {
 		io.WriteString(w, `var mArg={"attachments":[]};`)
 	}))
 	defer server.Close()
-	client := testClient(t, server)
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{ChapterConcurrency: 4, RequestIntervalMs: 50, RequestBurst: 1},
+		Endpoints: chaoxing.Endpoints{
+			CourseList: server.URL + "/courselist",
+			Catalog:    server.URL + "/catalog",
+			Cards:      server.URL + "/cards",
+		},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
 	snapshot, err := client.DiscoverCourse(context.Background(), testSession(), chaoxing.CourseRef{
 		CourseID: "101", ClassID: "202", CPI: "303",
 	})
@@ -435,5 +474,187 @@ func TestDiscoveryBoundsConcurrencyAndKeepsOrder(t *testing.T) {
 		if chapter.ChapterID != strconv.Itoa(5001+index) || chapter.SortOrder != index {
 			t.Fatal("并发读取改变了章节顺序")
 		}
+	}
+}
+
+func TestDiscoverMultiCardChapterRunsConcurrentlyAndPreservesOrder(t *testing.T) {
+	var active, peak atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/catalog":
+			io.WriteString(w, `<div id="cur5001" title="多卡片章" onclick="toOld('101','5001','202')"></div>`)
+		case "/study":
+			io.WriteString(w, `<input id="cardcount" value="5">`)
+		case "/cards":
+			cur := active.Add(1)
+			defer active.Add(-1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(120 * time.Millisecond)
+			num := r.URL.Query().Get("num")
+			fmt.Fprintf(w, `var mArg={"attachments":[{"objectId":"obj-%s","jobid":"job-%s","type":"video","isPassed":false}]};`, num, num)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing: chaoxing.PacingConfig{
+			ChapterConcurrency: 6,
+			RequestIntervalMs:  5,
+			RequestBurst:       6,
+		},
+		Endpoints: chaoxing.Endpoints{
+			Catalog: server.URL + "/catalog",
+			Study:   server.URL + "/study",
+			Cards:   server.URL + "/cards",
+		},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	start := time.Now()
+	snapshot, err := client.DiscoverCourse(context.Background(), testSession(), catalogTestRef)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("多卡片章节发现失败: %v", err)
+	}
+	if peak.Load() < 3 {
+		t.Fatalf("单章节多卡片未并发拉取: peak=%d elapsed=%v", peak.Load(), elapsed)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("多卡片并发耗时异常（应远低于串行 720ms）: %v", elapsed)
+	}
+	chapter := snapshot.Chapters[0]
+	if !reflect.DeepEqual(chapter.CardIndexes, []int{0, 1, 2, 3, 4, 5}) {
+		t.Fatalf("CardIndexes 未准确记录: %+v", chapter.CardIndexes)
+	}
+	if len(chapter.Attachments) != 6 {
+		t.Fatalf("多卡片附件数量异常: %d", len(chapter.Attachments))
+	}
+	for i, att := range chapter.Attachments {
+		if att.CardIndex != i || att.SortOrder != i || att.ObjectID != fmt.Sprintf("obj-%d", i) {
+			t.Fatalf("多卡片并发破坏了顺序: idx=%d att=%+v", i, att)
+		}
+	}
+}
+
+func TestDiscoverTransientAndShortRateLimitAutoRetry(t *testing.T) {
+	var transientHits, rateLimitHits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/catalog":
+			io.WriteString(w, `<div id="cur5001" title="瞬态章" onclick="toOld('101','5001','202')"></div><div id="cur5002" title="限流章" onclick="toOld('101','5002','202')"></div>`)
+		case "/cards":
+			switch r.URL.Query().Get("knowledgeid") {
+			case "5001":
+				if transientHits.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				io.WriteString(w, `var mArg={"attachments":[{"objectId":"v1","jobid":"j1","type":"video","isPassed":true}]};`)
+			case "5002":
+				if rateLimitHits.Add(1) == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				io.WriteString(w, `var mArg={"attachments":[{"objectId":"v2","jobid":"j2","type":"video","isPassed":false}]};`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	var waited []time.Duration
+	var waitMu sync.Mutex
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 10, RequestBurst: 4},
+		Endpoints: chaoxing.Endpoints{
+			Catalog: server.URL + "/catalog",
+			Cards:   server.URL + "/cards",
+		},
+		Wait: func(ctx context.Context, d time.Duration) error {
+			waitMu.Lock()
+			waited = append(waited, d)
+			waitMu.Unlock()
+			return ctx.Err()
+		},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snapshot, err := client.DiscoverCourse(context.Background(), testSession(), catalogTestRef)
+	if err != nil {
+		t.Fatalf("瞬态/短限流重试后应完整恢复: %v", err)
+	}
+	if len(snapshot.Chapters) != 2 || len(snapshot.Chapters[0].Attachments) != 1 || len(snapshot.Chapters[1].Attachments) != 1 {
+		t.Fatalf("重试恢复结果不完整: %+v", snapshot)
+	}
+	if transientHits.Load() != 2 || rateLimitHits.Load() != 2 {
+		t.Fatalf("重试次数不符合预期: transient=%d rateLimit=%d", transientHits.Load(), rateLimitHits.Load())
+	}
+	waitMu.Lock()
+	defer waitMu.Unlock()
+	if len(waited) != 2 {
+		t.Fatalf("应分别触发瞬态退避与短限流退避: %v", waited)
+	}
+}
+
+func TestCoverFetchDoesNotBlockCourseDiscoveryRateLimit(t *testing.T) {
+	payload := coverPNG(t, 400, 200)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 250, RequestBurst: 1},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, fetchErr := client.FetchCourseCover(context.Background(), server.URL+"/cover.png")
+			errs <- fetchErr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("封面拉取失败: %v", err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("封面拉取仍被主站 250ms 串行限流器阻塞: %v", elapsed)
+	}
+	if stats := client.Stats(); stats.RequestCount != 0 {
+		t.Fatalf("封面拉取不应占用或污染主站 API 限流计数: %+v", stats)
 	}
 }

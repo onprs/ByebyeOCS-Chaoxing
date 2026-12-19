@@ -98,18 +98,21 @@ func TestRateLimiterAdaptationBoundsAndCancellation(t *testing.T) {
 	limiter := &rateLimiter{}
 	configured := 200 * time.Millisecond
 	floor, ceiling := intervalBounds(configured, 0)
-	if floor != 100*time.Millisecond || ceiling != 800*time.Millisecond {
+	if floor != configured/3 || ceiling != 800*time.Millisecond {
 		t.Fatalf("边界不符：%s/%s", floor, ceiling)
+	}
+	if lowFloor, lowCeiling := intervalBounds(10*time.Millisecond, 0); lowFloor != 10*time.Millisecond || lowCeiling != 400*time.Millisecond {
+		t.Fatalf("极低间隔保护边界不符：%s/%s", lowFloor, lowCeiling)
 	}
 	if got := limiter.currentInterval(configured, 0); got != configured {
 		t.Fatalf("初始间隔应等于配置值：%s", got)
 	}
-	for range 50 {
+	for range rateLimiterStreakStep {
 		limiter.onSuccess(configured, 0)
 	}
 	accelerated := limiter.currentInterval(configured, 0)
 	if accelerated >= configured || accelerated < floor {
-		t.Fatalf("连续成功后应加速且不低于下限：%s", accelerated)
+		t.Fatalf("连续成功后应快速加速且不低于下限：%s", accelerated)
 	}
 	for range 2000 {
 		limiter.onSuccess(configured, 0)
@@ -136,9 +139,9 @@ func TestRateLimiterAdaptationBoundsAndCancellation(t *testing.T) {
 	if got := limiter.currentInterval(150*time.Millisecond, 30*time.Millisecond); got != 30*time.Millisecond {
 		t.Fatalf("显式下限未生效：%s", got)
 	}
-	minFloor, _ := intervalBounds(150*time.Millisecond, 5*time.Millisecond)
-	if minFloor != 10*time.Millisecond {
-		t.Fatalf("下限不能低于 10 毫秒：%s", minFloor)
+	minFloor, _ := intervalBounds(150*time.Millisecond, 500*time.Microsecond)
+	if minFloor != time.Millisecond {
+		t.Fatalf("下限不能低于 1 毫秒：%s", minFloor)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -148,27 +151,139 @@ func TestRateLimiterAdaptationBoundsAndCancellation(t *testing.T) {
 	}
 }
 
+func TestHostRateLimiterBurstAndPerHostIsolation(t *testing.T) {
+	limiter := newHostRateLimiter()
+	interval := 80 * time.Millisecond
+
+	// 1. Burst=4 时首批 4 个并发请求应几乎无等待放行，第 5 个请求需等待约一个间隔。
+	start := time.Now()
+	arrivals := make([]time.Duration, 5)
+	var wg sync.WaitGroup
+	for i := range 5 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if err := limiter.wait(context.Background(), "mooc1.chaoxing.com", interval, interval, 4); err != nil {
+				t.Errorf("wait 失败: %v", err)
+				return
+			}
+			arrivals[idx] = time.Since(start)
+		}(i)
+	}
+	wg.Wait()
+	fastCount := 0
+	var maxElapsed time.Duration
+	for _, d := range arrivals {
+		if d < 35*time.Millisecond {
+			fastCount++
+		}
+		if d > maxElapsed {
+			maxElapsed = d
+		}
+	}
+	if fastCount < 4 {
+		t.Fatalf("突发窗口未放行首批 4 个请求: arrivals=%v", arrivals)
+	}
+	if maxElapsed < 55*time.Millisecond {
+		t.Fatalf("超出突发配额的请求未被平滑节流: arrivals=%v", arrivals)
+	}
+
+	// 2. mooc1 触发 429 退避并清空突发后，mooc2-ans 应完全不受阻塞且保持自身节奏。
+	limiter.onThrottle("mooc1.chaoxing.com", interval, interval)
+	otherStart := time.Now()
+	if err := limiter.wait(context.Background(), "mooc2-ans.chaoxing.com", interval, interval, 2); err != nil {
+		t.Fatalf("独立主机等待失败: %v", err)
+	}
+	if elapsed := time.Since(otherStart); elapsed > 35*time.Millisecond {
+		t.Fatalf("其他主机被 mooc1 的退避连带阻塞: %v", elapsed)
+	}
+
+	// mooc1 下一次请求必须等待退避冷却，不能继续利用残余突发信用。
+	throttledStart := time.Now()
+	if err := limiter.wait(context.Background(), "mooc1.chaoxing.com", interval, interval, 4); err != nil {
+		t.Fatalf("退避主机等待失败: %v", err)
+	}
+	if elapsed := time.Since(throttledStart); elapsed < 120*time.Millisecond {
+		t.Fatalf("429 退避后未清空突发令牌: elapsed=%v", elapsed)
+	}
+}
+
+func TestDNSCacheCoalescingAndInvalidation(t *testing.T) {
+	cache := newDNSCache(net.DefaultResolver, time.Minute)
+	// 纯 IP 字面量直通，不写缓存。
+	addrs, fromCache, err := cache.lookup(context.Background(), "127.0.0.1")
+	if err != nil || fromCache || len(addrs) != 1 || addrs[0].String() != "127.0.0.1" {
+		t.Fatalf("IP 字面量直通异常: addrs=%v fromCache=%v err=%v", addrs, fromCache, err)
+	}
+	// 手动注入缓存项验证命中与失效。
+	now := time.Now()
+	cache.mu.Lock()
+	cache.entries["example.chaoxing.test"] = dnsCacheEntry{
+		addrs:   []netip.Addr{netip.MustParseAddr("47.96.1.1")},
+		expires: now.Add(time.Minute),
+	}
+	cache.mu.Unlock()
+	cachedAddrs, hit, err := cache.lookup(context.Background(), "EXAMPLE.CHAOXING.TEST.")
+	if err != nil || !hit || len(cachedAddrs) != 1 || cachedAddrs[0].String() != "47.96.1.1" {
+		t.Fatalf("DNS 缓存大小写规范化命中失败: addrs=%v hit=%v err=%v", cachedAddrs, hit, err)
+	}
+	cache.invalidate("example.chaoxing.test")
+	cache.mu.Lock()
+	_, stillExists := cache.entries["example.chaoxing.test"]
+	cache.mu.Unlock()
+	if stillExists {
+		t.Fatal("DNS 缓存 invalidate 未清除目标条目")
+	}
+
+	// 验证阻塞解析时首发起者可即时响应 ctx 取消，不被后台超时拖死。
+	unblock := make(chan struct{})
+	defer close(unblock)
+	slowResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			select {
+			case <-unblock:
+			case <-ctx.Done():
+			}
+			return nil, context.DeadlineExceeded
+		},
+	}
+	slowCache := newDNSCache(slowResolver, time.Minute)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := slowCache.lookup(cancelCtx, "slow.chaoxing.test"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("阻塞 DNS 解析未按调用方超时取消: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("DNS 发起者未即时响应 ctx 取消: %v", elapsed)
+	}
+}
+
 func TestDeclarativeUpdatePacingAndCacheExportImport(t *testing.T) {
 	client, err := NewClient(ClientOptions{
 		Capabilities: CapabilitiesConfig{AllowRead: true},
-		Pacing:       PacingConfig{ChapterConcurrency: 6, RequestIntervalMs: 150},
+		Pacing:       PacingConfig{ChapterConcurrency: 6, RequestIntervalMs: 150, RequestBurst: 3},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
 
-	if client.chapterConcurrency() != 6 || client.requestInterval() != 150*time.Millisecond {
-		t.Fatalf("初始节奏未生效: %d / %s", client.chapterConcurrency(), client.requestInterval())
+	if client.chapterConcurrency() != 6 || client.requestInterval() != 150*time.Millisecond || client.requestBurst() != 3 {
+		t.Fatalf("初始节奏未生效: %d / %s / %d", client.chapterConcurrency(), client.requestInterval(), client.requestBurst())
 	}
-	if err := client.UpdatePacing(PacingConfig{ChapterConcurrency: 12, RequestIntervalMs: 100, RequestIntervalFloorMs: 50}); err != nil {
-		t.Fatal(err)
+	if err := client.UpdatePacing(PacingConfig{ChapterConcurrency: 12, RequestIntervalMs: 10, RequestIntervalFloorMs: 5, RequestBurst: 8}); err != nil {
+		t.Fatalf("放宽后的极限节奏配置应被接受: %v", err)
 	}
-	if client.chapterConcurrency() != 12 || client.requestInterval() != 100*time.Millisecond || client.requestIntervalFloor() != 50*time.Millisecond {
+	if client.chapterConcurrency() != 12 || client.requestInterval() != 10*time.Millisecond || client.requestIntervalFloor() != 5*time.Millisecond || client.requestBurst() != 8 {
 		t.Fatal("声明式 UpdatePacing 未生效")
 	}
-	if err := client.UpdatePacing(PacingConfig{RequestIntervalMs: 10}); err == nil {
-		t.Fatal("低于 50ms 的节奏不应被接受")
+	if err := client.UpdatePacing(PacingConfig{RequestIntervalMs: -1}); err == nil {
+		t.Fatal("负值请求间隔不应被接受")
+	}
+	if err := client.UpdatePacing(PacingConfig{RequestBurst: protocol.MaxDiscoverConcurrency + 1}); err == nil {
+		t.Fatal("超出上限的突发配额不应被接受")
 	}
 
 	// 资源缓存并发合并、过期刷新及跨进程导入导出。

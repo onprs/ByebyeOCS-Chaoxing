@@ -192,7 +192,7 @@ type Client struct {
 	ownedTransport   *netHTTPTransport
 	ownedAudioClient *netHTTPTransport
 
-	limiter *rateLimiter
+	limiter *hostRateLimiter
 
 	pacingMu       sync.RWMutex
 	pacing         PacingConfig
@@ -280,11 +280,11 @@ func NewClient(options ClientOptions) (*Client, error) {
 		audioTransport:   audioTransport,
 		ownedTransport:   ownedMain,
 		ownedAudioClient: ownedAudio,
-		limiter:          &rateLimiter{},
+		limiter:          newHostRateLimiter(),
 		pacing:           pacing,
 		pacingProvider:   options.PacingProvider,
 		discoverSlots:    make(chan struct{}, protocol.MaxDiscoverConcurrency),
-		coverSlots:       make(chan struct{}, 2),
+		coverSlots:       make(chan struct{}, 8),
 		execSlots:        make(chan struct{}, execCfg.Concurrency),
 		sfRef:            sfRef,
 		now:              nowFn,
@@ -355,24 +355,45 @@ func normalizeDNSServerAddr(raw string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+const (
+	defaultChapterConcurrency = 12
+	defaultRequestIntervalMs  = 40
+	defaultRequestBurst       = 4
+)
+
 func normalizePacingConfig(cfg PacingConfig) (PacingConfig, error) {
-	if cfg.RequestIntervalMs <= 0 {
-		cfg.RequestIntervalMs = 300
+	if cfg.RequestIntervalMs < 0 {
+		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "上游请求间隔无效")
 	}
-	if cfg.RequestIntervalMs < 50 {
-		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "上游请求间隔不得低于 50 毫秒")
+	if cfg.RequestIntervalMs == 0 {
+		cfg.RequestIntervalMs = defaultRequestIntervalMs
 	}
 	if cfg.RequestIntervalFloorMs < 0 {
 		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "上游请求间隔下限无效")
 	}
-	if cfg.MaxChapters <= 0 {
+	if cfg.RequestBurst < 0 {
+		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "上游突发配额无效")
+	}
+	if cfg.RequestBurst == 0 {
+		cfg.RequestBurst = defaultRequestBurst
+	}
+	if cfg.RequestBurst > protocol.MaxDiscoverConcurrency {
+		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "上游突发配额过大")
+	}
+	if cfg.MaxChapters < 0 {
+		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "章节上限无效")
+	}
+	if cfg.MaxChapters == 0 {
 		cfg.MaxChapters = 300
 	}
 	if cfg.MaxChapters > 1000 {
 		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "章节上限过大")
 	}
-	if cfg.ChapterConcurrency <= 0 {
-		cfg.ChapterConcurrency = 4
+	if cfg.ChapterConcurrency < 0 {
+		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "并发章节上限无效")
+	}
+	if cfg.ChapterConcurrency == 0 {
+		cfg.ChapterConcurrency = defaultChapterConcurrency
 	}
 	if cfg.ChapterConcurrency > protocol.MaxDiscoverConcurrency {
 		return PacingConfig{}, protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "并发章节上限过大")
@@ -472,8 +493,11 @@ func (c *Client) Capabilities() ClientCapabilities {
 }
 
 // UpdatePacing 声明式动态调整并发度与请求节奏，无需实现 Go 接口，线程安全。
-// 非正数字段保持原配置不变。
+// 零值字段保持原配置不变，负数字段将被拒绝。
 func (c *Client) UpdatePacing(patch PacingConfig) error {
+	if patch.ChapterConcurrency < 0 || patch.RequestIntervalMs < 0 || patch.RequestIntervalFloorMs < 0 || patch.RequestBurst < 0 || patch.MaxChapters < 0 {
+		return protocol.Fail(protocol.FailurePermanent, protocol.CodeInvalidConfig, "节奏配置不允许负值")
+	}
 	c.pacingMu.Lock()
 	defer c.pacingMu.Unlock()
 	next := c.pacing
@@ -485,6 +509,9 @@ func (c *Client) UpdatePacing(patch PacingConfig) error {
 	}
 	if patch.RequestIntervalFloorMs > 0 {
 		next.RequestIntervalFloorMs = patch.RequestIntervalFloorMs
+	}
+	if patch.RequestBurst > 0 {
+		next.RequestBurst = patch.RequestBurst
 	}
 	if patch.MaxChapters > 0 {
 		next.MaxChapters = patch.MaxChapters
@@ -546,7 +573,17 @@ func (c *Client) chapterConcurrency() int {
 	if val > 0 {
 		return val
 	}
-	return 4
+	return defaultChapterConcurrency
+}
+
+func (c *Client) requestBurst() int {
+	c.pacingMu.RLock()
+	val := c.pacing.RequestBurst
+	c.pacingMu.RUnlock()
+	if val > 0 {
+		return val
+	}
+	return defaultRequestBurst
 }
 
 func (c *Client) maxChapters() int {
@@ -672,7 +709,7 @@ func (c *Client) sendTracked(ctx context.Context, spec requestSpec) (HTTPRespons
 	transmitted := false
 	for hop := 0; ; hop++ {
 		if !spec.skipRateLimit && (hop == 0 || spec.redirect == redirectProfileHTTPSUpgrade) {
-			if waitErr := c.limiter.wait(ctx, c.requestInterval(), c.requestIntervalFloor()); waitErr != nil {
+			if waitErr := c.limiter.wait(ctx, currentURL.Hostname(), c.requestInterval(), c.requestIntervalFloor(), c.requestBurst()); waitErr != nil {
 				return HTTPResponse{}, transmitted, requestFailure(waitErr, "平台请求等待中断")
 			}
 		}
@@ -848,10 +885,10 @@ func (c *Client) doPlatform(ctx context.Context, scope *SessionScope, method, ra
 	case http.StatusForbidden:
 		return nil, protocol.Fail(protocol.FailureForbidden, protocol.CodeUpstreamForbidden, "平台拒绝访问，可能需要重新验证身份")
 	case http.StatusTooManyRequests:
-		c.limiter.onThrottle(c.requestInterval(), c.requestIntervalFloor())
+		c.limiter.onThrottle(target.Hostname(), c.requestInterval(), c.requestIntervalFloor())
 		return nil, protocol.FailWithRetry(protocol.FailureRateLimited, protocol.CodeUpstreamRateLimited, "平台限流，等待冷却后恢复", platformRetryAfter(headerGet(resp.Headers, "Retry-After"), c.now()))
 	case http.StatusOK:
-		c.limiter.onSuccess(c.requestInterval(), c.requestIntervalFloor())
+		c.limiter.onSuccess(target.Hostname(), c.requestInterval(), c.requestIntervalFloor())
 		return resp.Body, nil
 	default:
 		return nil, protocol.Fail(protocol.FailureTransient, protocol.CodeUpstreamUnavailable, "平台暂时不可用，等待自动恢复")

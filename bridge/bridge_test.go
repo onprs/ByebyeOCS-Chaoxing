@@ -382,7 +382,8 @@ func TestBridgeRegistryAndHostTransportEndToEnd(t *testing.T) {
 	}
 
 	if _, err := bridge.UnmarshalEnvelope[chaoxing.ClientStats](reg.Invoke(handle, "", "engine.update_pacing", mustJSON(t, chaoxing.PacingConfig{
-		RequestIntervalMs: 60,
+		RequestIntervalMs: 15,
+		RequestBurst:      6,
 	}))); err != nil {
 		t.Fatalf("engine.update_pacing 失败: %v", err)
 	}
@@ -439,7 +440,7 @@ func TestBridgeRegistryAndHostTransportEndToEnd(t *testing.T) {
 		"session": coursesRes.UpdatedSession,
 		"course":  courseRef,
 	})))
-	if err != nil || len(snap1.Chapters) != 1 || len(snap1.Chapters[0].Attachments) != 1 {
+	if err != nil || len(snap1.Chapters) != 1 || len(snap1.Chapters[0].Attachments) != 1 || !reflect.DeepEqual(snap1.Chapters[0].CardIndexes, []int{0}) {
 		t.Fatalf("首次 course.discover 失败: %v, snap=%+v", err, snap1)
 	}
 	if cardListHits.Load() != 1 {

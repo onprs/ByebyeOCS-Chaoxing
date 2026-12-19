@@ -33,27 +33,40 @@ func IsBlockTag(tag string) bool {
 func Parse(raw []byte) *Node {
 	document, err := xhtml.Parse(bytes.NewReader(raw))
 	if err != nil {
-		return &Node{Tag: "#document", Attrs: map[string]string{}}
+		return &Node{Tag: "#document"}
 	}
 	converted := convertNode(document)
 	if converted == nil {
-		return &Node{Tag: "#document", Attrs: map[string]string{}}
+		return &Node{Tag: "#document"}
 	}
 	return converted
 }
 
+func lowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 func convertNode(node *xhtml.Node) *Node {
-	converted := &Node{Tag: "#document", Attrs: map[string]string{}}
+	var converted *Node
 	switch node.Type {
 	case xhtml.DocumentNode:
+		converted = &Node{Tag: "#document"}
 	case xhtml.ElementNode:
-		converted.Tag = strings.ToLower(node.Data)
-		for _, attribute := range node.Attr {
-			converted.Attrs[strings.ToLower(attribute.Key)] = attribute.Val
+		converted = &Node{Tag: lowerASCIIFast(node.Data)}
+		if len(node.Attr) > 0 {
+			attrs := make(map[string]string, len(node.Attr))
+			for _, attribute := range node.Attr {
+				attrs[lowerASCIIFast(attribute.Key)] = attribute.Val
+			}
+			converted.Attrs = attrs
 		}
 	case xhtml.TextNode:
-		converted.Tag = "#text"
-		converted.Text = node.Data
+		converted = &Node{Tag: "#text", Text: node.Data}
 	case xhtml.CommentNode, xhtml.DoctypeNode, xhtml.ErrorNode:
 		return nil
 	default:
@@ -69,23 +82,35 @@ func convertNode(node *xhtml.Node) *Node {
 
 // Attr 返回节点指定属性的小写键值。
 func (n *Node) Attr(name string) string {
-	if n == nil {
+	if n == nil || len(n.Attrs) == 0 {
 		return ""
 	}
-	return n.Attrs[strings.ToLower(name)]
+	return n.Attrs[lowerASCIIFast(name)]
 }
 
 // HasClass 判断节点 class 列表中是否包含指定类名。
 func (n *Node) HasClass(name string) bool {
-	if n == nil {
+	if n == nil || name == "" || len(n.Attrs) == 0 {
 		return false
 	}
-	for _, item := range strings.Fields(n.Attr("class")) {
-		if item == name {
-			return true
+	classes := n.Attrs["class"]
+	if classes == "" {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(classes); i++ {
+		if i == len(classes) || isASCIIHTMLSpace(classes[i]) {
+			if i > start && classes[start:i] == name {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
+}
+
+func isASCIIHTMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
 }
 
 // Walk 深度优先遍历当前节点及其所有后代节点。

@@ -5,7 +5,7 @@
 ## 功能概览
 
 - **身份验证与主体核验**：`Client.Login`、`ProbeSubject`（支持账户资料页与 JSON 端点）与 `LoginAndVerify`，产出可序列化的 `Session`。
-- **课程目录与任务点读取**：`ListCourses`、`DiscoverCourse`、`DiscoverCourseWithHint`、`CheckTask`、`FetchCourseCover`、可导入/导出的章节卡片目录缓存（`SetResourceCache`、`ExportResourceCache`、`ImportResourceCache`）以及显式隔离的会话作用域（`NewSessionScope`）。
+- **课程目录与任务点读取**：`ListCourses`、`DiscoverCourse`、`DiscoverCourseWithHint`（支持由 `CourseSnapshot.StructureHint()` 导出结构指纹）、`CheckTask`、`FetchCourseCover`、可导入/导出的章节卡片目录缓存（`SetResourceCache`、`ExportResourceCache`、`ImportResourceCache`）以及显式隔离的会话作用域（`NewSessionScope`）。
 - **音视频与文档任务执行**：支持托管式执行（`RunMedia`、`ExecuteDocument`）与可序列化断点推进（`PrepareMedia`、`StepMedia`），并将执行观察与独立平台核验（`CheckTask`）分离。
 - **章节测验与动态字形还原**：支持测验读取（`ReadWork`）、确定性答案映射（`MapWorkAnswer`）、两阶段提交（`PrepareWorkSubmission` / `CommitWorkSubmission`）与一键核对提交（`SubmitWork`）；内置动态混淆字体轮廓还原，支持外置参考库与按需释放内存。
 - **纯离线原语与多生态跨语言接入**：根包与 `protocol` 提供零网络 I/O 的加密、签名、页面解析与答案映射；`bridge`、`mobile`、`cabi` 与 `cmd/chaoxing-bridge` 共享同一份版本化 JSON 契约 [schema/bridge-v1.schema.json](schema/bridge-v1.schema.json)（含全部 37 个同步方法与后台任务的入参/出参定义），HTTP/SSE Sidecar 同时提供 [schema/openapi-v1.yaml](schema/openapi-v1.yaml)。
@@ -41,8 +41,9 @@ func example(ctx context.Context, session chaoxing.Session) error {
 			AllowExecute: true,
 		},
 		Pacing: chaoxing.PacingConfig{
-			ChapterConcurrency: 4,
-			RequestIntervalMs:  300,
+			ChapterConcurrency: 12,
+			RequestIntervalMs:  40,
+			RequestBurst:       4,
 		},
 	})
 	if err != nil {
