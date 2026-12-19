@@ -603,7 +603,7 @@ func ParseCardPage(payload []byte, cardIndex int) (CardPage, error) {
 	config, err := ParseCardsConfig(payload)
 	if err != nil {
 		if emptyCardConfig(payload) {
-			return CardPage{CardIndex: cardIndex, Empty: true}, nil
+			return CardPage{CardIndex: cardIndex, Attachments: []Attachment{}, Empty: true}, nil
 		}
 		return CardPage{}, Fail(FailureCapabilityMissing, CodeParseUnrecognized, "任务卡片结构未识别")
 	}

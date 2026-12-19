@@ -16,7 +16,46 @@ typedef int (*cabi_transport_fn)(
 	cabi_buf_free_fn* out_free_fn,
 	void* user_data
 );
+typedef int (*cabi_cache_load_fn)(
+	const char* key,
+	char** out_entry,
+	int* out_len,
+	cabi_buf_free_fn* out_free_fn,
+	void* user_data
+);
+typedef int (*cabi_cache_store_fn)(
+	const char* key,
+	const char* entry_json,
+	int entry_len,
+	void* user_data
+);
 typedef void (*cabi_event_fn)(const char* event_json, int event_len, void* user_data);
+
+static int cabi_call_cache_load(
+	void* fn_ptr,
+	const char* key,
+	char** out_entry,
+	int* out_len,
+	void** out_free_fn,
+	void* user_data
+) {
+	cabi_cache_load_fn fn = (cabi_cache_load_fn)fn_ptr;
+	cabi_buf_free_fn free_fn = NULL;
+	int rc = fn(key, out_entry, out_len, &free_fn, user_data);
+	*out_free_fn = (void*)free_fn;
+	return rc;
+}
+
+static int cabi_call_cache_store(
+	void* fn_ptr,
+	const char* key,
+	const char* entry_json,
+	int entry_len,
+	void* user_data
+) {
+	cabi_cache_store_fn fn = (cabi_cache_store_fn)fn_ptr;
+	return fn(key, entry_json, entry_len, user_data);
+}
 
 static int cabi_call_transport(
 	void* fn_ptr,
@@ -64,16 +103,20 @@ import "C"
 import (
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/onprs/ByebyeOCS-Chaoxing/bridge"
 	"github.com/onprs/ByebyeOCS-Chaoxing/protocol"
+	"github.com/onprs/ByebyeOCS-Chaoxing/secretfont"
 )
 
 const (
-	maxCABIHostResponseBytes = 20 << 20 // 20 MiB 防御性硬上限（覆盖 12MiB 音频 Base64 JSON 膨胀）
-	maxCABIErrorMessageBytes = 4096
+	maxCABIHostResponseBytes  = 20 << 20 // 20 MiB 防御性硬上限（覆盖 12MiB 音频 Base64 JSON 膨胀）
+	maxCABIHostCacheBytes     = 2 << 20  // 2 MiB 单条宿主缓存条目上限
+	maxCABISecretFontRefBytes = 64 << 20 // 64 MiB 外置字形参考库字节流上限
+	maxCABIErrorMessageBytes  = 4096
 )
 
 func cstrToGo(s *C.char) string {
@@ -214,13 +257,82 @@ var (
 	sinkBoxes   = map[int64]*cEventSinkBox{}
 )
 
-func createEngineInternal(configJSON []byte, transportFn, transportUserData, eventFn, eventUserData unsafe.Pointer) *C.char {
+type cHostCache struct {
+	loadFn   unsafe.Pointer
+	storeFn  unsafe.Pointer
+	userData unsafe.Pointer
+}
+
+func (c cHostCache) LoadCardIndexesJSON(key string) ([]byte, error) {
+	if c.loadFn == nil {
+		return nil, nil
+	}
+	cKey := C.CString(key)
+	defer C.free(unsafe.Pointer(cKey))
+
+	var outEntry *C.char
+	var outLen C.int
+	var outFree unsafe.Pointer
+
+	rc := C.cabi_call_cache_load(c.loadFn, cKey, &outEntry, &outLen, &outFree, c.userData)
+	defer func() {
+		if outEntry != nil && outFree != nil {
+			C.cabi_call_buf_free(outFree, unsafe.Pointer(outEntry), c.userData)
+		}
+	}()
+
+	if rc < 0 {
+		return nil, errors.New("宿主缓存读取失败")
+	}
+	if rc != 0 || outEntry == nil {
+		return nil, nil
+	}
+	if outLen < 0 || int(outLen) > maxCABIHostCacheBytes {
+		return nil, errors.New("宿主缓存条目超出允许体积上限")
+	}
+	if outLen == 0 {
+		n := int(C.cabi_strnlen(outEntry, maxCABIHostCacheBytes+1))
+		if n == 0 || n > maxCABIHostCacheBytes {
+			return nil, nil
+		}
+		return C.GoBytes(unsafe.Pointer(outEntry), C.int(n)), nil
+	}
+	return C.GoBytes(unsafe.Pointer(outEntry), outLen), nil
+}
+
+func (c cHostCache) StoreCardIndexesJSON(key string, entryJSON []byte) error {
+	if c.storeFn == nil {
+		return nil
+	}
+	if len(entryJSON) > math.MaxInt32 {
+		return errors.New("缓存条目超出 C-ABI 整数长度上限")
+	}
+	cKey := C.CString(key)
+	defer C.free(unsafe.Pointer(cKey))
+	cEntry := C.CString(string(entryJSON))
+	defer C.free(unsafe.Pointer(cEntry))
+
+	if rc := C.cabi_call_cache_store(c.storeFn, cKey, cEntry, C.int(len(entryJSON)), c.userData); rc != 0 {
+		return errors.New("宿主缓存写入失败")
+	}
+	return nil
+}
+
+func createEngineInternal(
+	configJSON []byte,
+	transportFn, transportUserData unsafe.Pointer,
+	cacheLoadFn, cacheStoreFn, cacheUserData unsafe.Pointer,
+	eventFn, eventUserData unsafe.Pointer,
+) *C.char {
 	box := &cEventSinkBox{fn: eventFn, userData: eventUserData}
 	hooks := bridge.HostHooks{
 		EventSink: box,
 	}
 	if transportFn != nil {
 		hooks.Transport = cHostTransport{fn: transportFn, userData: transportUserData}
+	}
+	if cacheLoadFn != nil || cacheStoreFn != nil {
+		hooks.Cache = cHostCache{loadFn: cacheLoadFn, storeFn: cacheStoreFn, userData: cacheUserData}
 	}
 	handle, env := bridge.DefaultRegistry().CreateEngine(configJSON, hooks)
 	if handle > 0 {
@@ -229,6 +341,50 @@ func createEngineInternal(configJSON []byte, transportFn, transportUserData, eve
 		sinkBoxesMu.Unlock()
 	}
 	return bytesToCStr(env)
+}
+
+func secretFontStatusInternal() *C.char {
+	return bytesToCStr(bridge.MarshalOK(secretfont.CurrentStatus()))
+}
+
+func loadSecretFontRefFileInternal(path string) *C.char {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return bytesToCStr(bridge.MarshalError(protocol.Fail(protocol.FailurePermanent, protocol.CodeBridgeInvalidRequest, "字形参考库文件路径不能为空")))
+	}
+	ref, err := secretfont.LoadReferenceFile(trimmed)
+	if err != nil {
+		return bytesToCStr(bridge.MarshalError(protocol.Fail(protocol.FailureCapabilityMissing, protocol.CodeSecretFontRefMissing, "加载字形参考库失败: "+err.Error())))
+	}
+	secretfont.SetDefaultReference(ref)
+	return bytesToCStr(bridge.MarshalOK(map[string]any{
+		"entry_count": ref.EntryCount(),
+		"byte_size":   ref.ByteSize(),
+	}))
+}
+
+func loadSecretFontRefBytesInternal(data unsafe.Pointer, dataLen int) *C.char {
+	if data == nil || dataLen <= 0 {
+		return bytesToCStr(bridge.MarshalError(protocol.Fail(protocol.FailurePermanent, protocol.CodeBridgeInvalidRequest, "字形参考库字节流不能为空")))
+	}
+	if dataLen > maxCABISecretFontRefBytes {
+		return bytesToCStr(bridge.MarshalError(protocol.Fail(protocol.FailurePermanent, protocol.CodeBridgeInvalidRequest, "字形参考库字节流超出允许上限")))
+	}
+	raw := C.GoBytes(data, C.int(dataLen))
+	ref, err := secretfont.LoadReference(raw)
+	if err != nil {
+		return bytesToCStr(bridge.MarshalError(protocol.Fail(protocol.FailureCapabilityMissing, protocol.CodeSecretFontRefMissing, "解析字形参考库失败: "+err.Error())))
+	}
+	secretfont.SetDefaultReference(ref)
+	return bytesToCStr(bridge.MarshalOK(map[string]any{
+		"entry_count": ref.EntryCount(),
+		"byte_size":   ref.ByteSize(),
+	}))
+}
+
+func releaseSecretFontRefInternal() *C.char {
+	secretfont.ReleaseDefaultReference()
+	return bytesToCStr(bridge.MarshalOK(map[string]any{"released": true}))
 }
 
 func setEventSinkInternal(handle int64, eventFn, userData unsafe.Pointer) *C.char {

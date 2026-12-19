@@ -803,3 +803,33 @@ func TestResourceCacheEvictionClockSkewAndReloadCap(t *testing.T) {
 		t.Fatalf("reloadCardIndexes 超出缓存容量上限: got=%d limit=%d", got, resourceCacheLimit)
 	}
 }
+
+func TestRootPackageOfflineExports(t *testing.T) {
+	if enc := EncryptLoginField("13800138000"); enc == "" || enc == "13800138000" {
+		t.Fatalf("EncryptLoginField 异常: %q", enc)
+	}
+	form := BuildLoginForm(Credentials{Account: "13800138000", Password: "secret"})
+	if form.Get("fid") != "-1" || form.Get("uname") == "" || form.Get("password") == "" {
+		t.Fatalf("BuildLoginForm 异常: %+v", form)
+	}
+	sig, err := SignMediaProgress(ProgressSignParams{
+		CourseID:    "50",
+		ClassID:     "100",
+		UserID:      "200",
+		TaskPointID: "job-1",
+		ObjectID:    "obj-1",
+		PositionSec: 30,
+		DurationSec: 120,
+		OtherInfo:   "nodeId_1",
+		MediaType:   "Video",
+	})
+	if err != nil || len(sig.Enc) != 32 {
+		t.Fatalf("SignMediaProgress 异常: %+v / %v", sig, err)
+	}
+	courses, err := ParseCourseList([]byte(`<li class="course"><a href="/visit/stucoursemiddle?courseid=1&clazzid=2&cpi=3">进入</a><span class="course-name" title="离线课"></span></li>`), nil)
+	if err != nil || len(courses) != 1 || courses[0].Title != "离线课" {
+		t.Fatalf("ParseCourseList 异常: %+v / %v", courses, err)
+	}
+	status := CurrentSecretFontStatus()
+	_ = status.Embedded
+}

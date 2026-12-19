@@ -5,19 +5,20 @@
 //
 // 所有返回 char* 的导出函数均在 C 堆上分配 UTF-8 NUL 结尾 JSON 字符串，
 // 调用方读取完毕后必须调用 chaoxing_free_string 释放内存。
-// 禁止在 transport_fn / event_fn 回调线程内同步重入 chaoxing_close_engine 或 chaoxing_set_event_sink。
+// 禁止在任何宿主回调线程内同步重入 chaoxing_close_engine 或 chaoxing_set_event_sink。
 package main
 
 // #include <stdint.h>
 //
 // typedef const char chaoxing_cstr;
+// typedef const unsigned char chaoxing_cbytes;
 // typedef void (*chaoxing_buf_free_fn)(void* ptr, void* user_data);
 //
 // /*
-//  * 宿主网络传输与事件回调契约：
+//  * 宿主网络传输、缓存与事件回调契约：
 //  * 1. 所有返回的 char* 必须由调用方调用 chaoxing_free_string 释放。
-//  * 2. 禁止在 chaoxing_transport_fn 或 chaoxing_event_fn 回调线程内同步重入
-//  *    chaoxing_close_engine 或 chaoxing_set_event_sink。
+//  * 2. 禁止在任何宿主回调线程内同步重入 chaoxing_close_engine 或 chaoxing_set_event_sink。
+//  * 3. chaoxing_cache_load_fn 命中返回 0 并写入 JSON 字节与长度；未命中返回 1（或 out_entry=NULL）；异常返回负值。
 //  */
 // typedef int (*chaoxing_transport_fn)(
 // 	const char* req_json,
@@ -25,6 +26,21 @@ package main
 // 	char** out_resp,
 // 	int* out_len,
 // 	chaoxing_buf_free_fn* out_free_fn,
+// 	void* user_data
+// );
+//
+// typedef int (*chaoxing_cache_load_fn)(
+// 	const char* key,
+// 	char** out_entry,
+// 	int* out_len,
+// 	chaoxing_buf_free_fn* out_free_fn,
+// 	void* user_data
+// );
+//
+// typedef int (*chaoxing_cache_store_fn)(
+// 	const char* key,
+// 	const char* entry_json,
+// 	int entry_len,
 // 	void* user_data
 // );
 //
@@ -50,7 +66,7 @@ func chaoxing_version() *C.char {
 
 //export chaoxing_create_engine
 func chaoxing_create_engine(configJSON *C.chaoxing_cstr) *C.char {
-	return createEngineInternal(cstrToBytes(configJSON), nil, nil, nil, nil)
+	return createEngineInternal(cstrToBytes(configJSON), nil, nil, nil, nil, nil, nil, nil)
 }
 
 //export chaoxing_create_engine_with_hooks
@@ -61,7 +77,30 @@ func chaoxing_create_engine_with_hooks(
 	eventFn C.chaoxing_event_fn,
 	eventUserData unsafe.Pointer,
 ) *C.char {
-	return createEngineInternal(cstrToBytes(configJSON), unsafe.Pointer(transportFn), transportUserData, unsafe.Pointer(eventFn), eventUserData)
+	return createEngineInternal(cstrToBytes(configJSON), unsafe.Pointer(transportFn), transportUserData, nil, nil, nil, unsafe.Pointer(eventFn), eventUserData)
+}
+
+//export chaoxing_create_engine_ex
+func chaoxing_create_engine_ex(
+	configJSON *C.chaoxing_cstr,
+	transportFn C.chaoxing_transport_fn,
+	transportUserData unsafe.Pointer,
+	cacheLoadFn C.chaoxing_cache_load_fn,
+	cacheStoreFn C.chaoxing_cache_store_fn,
+	cacheUserData unsafe.Pointer,
+	eventFn C.chaoxing_event_fn,
+	eventUserData unsafe.Pointer,
+) *C.char {
+	return createEngineInternal(
+		cstrToBytes(configJSON),
+		unsafe.Pointer(transportFn),
+		transportUserData,
+		unsafe.Pointer(cacheLoadFn),
+		unsafe.Pointer(cacheStoreFn),
+		cacheUserData,
+		unsafe.Pointer(eventFn),
+		eventUserData,
+	)
 }
 
 //export chaoxing_invoke
@@ -96,6 +135,26 @@ func chaoxing_set_event_sink(handle C.int64_t, eventFn C.chaoxing_event_fn, user
 //export chaoxing_close_engine
 func chaoxing_close_engine(handle C.int64_t) *C.char {
 	return closeEngineInternal(int64(handle))
+}
+
+//export chaoxing_secretfont_status
+func chaoxing_secretfont_status() *C.char {
+	return secretFontStatusInternal()
+}
+
+//export chaoxing_load_secretfont_ref_file
+func chaoxing_load_secretfont_ref_file(path *C.chaoxing_cstr) *C.char {
+	return loadSecretFontRefFileInternal(cstrToGo(path))
+}
+
+//export chaoxing_load_secretfont_ref_bytes
+func chaoxing_load_secretfont_ref_bytes(data *C.chaoxing_cbytes, dataLen C.int) *C.char {
+	return loadSecretFontRefBytesInternal(unsafe.Pointer(data), int(dataLen))
+}
+
+//export chaoxing_release_secretfont_ref
+func chaoxing_release_secretfont_ref() *C.char {
+	return releaseSecretFontRefInternal()
 }
 
 //export chaoxing_free_string

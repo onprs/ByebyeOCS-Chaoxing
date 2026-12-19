@@ -43,12 +43,17 @@ func TestCABISharedLibraryBuildAndCrossLanguageInvocation(t *testing.T) {
 		"chaoxing_version",
 		"chaoxing_create_engine",
 		"chaoxing_create_engine_with_hooks",
+		"chaoxing_create_engine_ex",
 		"chaoxing_invoke",
 		"chaoxing_cancel",
 		"chaoxing_start_job",
 		"chaoxing_poll_events",
 		"chaoxing_set_event_sink",
 		"chaoxing_close_engine",
+		"chaoxing_secretfont_status",
+		"chaoxing_load_secretfont_ref_file",
+		"chaoxing_load_secretfont_ref_bytes",
+		"chaoxing_release_secretfont_ref",
 		"chaoxing_free_string",
 	} {
 		if !strings.Contains(headerText, symbol) {
@@ -237,6 +242,20 @@ int main(void) {
     pthread_mutex_destroy(&uctx->mu);
     free(uctx);
 
+    char* sf_status = chaoxing_secretfont_status();
+    if (sf_status == NULL || strstr(sf_status, "\"embedded\":false") == NULL) {
+        fprintf(stderr, "secretfont_status failed: %s\n", sf_status ? sf_status : "NULL");
+        return 9;
+    }
+    chaoxing_free_string(sf_status);
+
+    char* sf_rel = chaoxing_release_secretfont_ref();
+    if (sf_rel == NULL || strstr(sf_rel, "\"released\":true") == NULL) {
+        fprintf(stderr, "release_secretfont_ref failed: %s\n", sf_rel ? sf_rel : "NULL");
+        return 10;
+    }
+    chaoxing_free_string(sf_rel);
+
     if (saw_freed) {
         fprintf(stderr, "event callback accessed user_data after chaoxing_set_event_sink returned\n");
         return 8;
@@ -265,6 +284,8 @@ int main(void) {
 				io.WriteString(w, `<li class="course"><a href="/visit/stucoursemiddle?courseid=77&clazzid=88&cpi=99">进入</a><span class="course-name" title="FFI课程"></span></li>`)
 			case "/catalog":
 				io.WriteString(w, `<div class="chapter_item" onclick="toOld('77','101','88')"><span class="catalog_name">FFI章</span></div>`)
+			case "/study":
+				io.WriteString(w, `<div id="prev_tab"><ul><li cardid="c1"></li></ul></div><input id="cardcount" value="0">`)
 			case "/cards":
 				io.WriteString(w, `<script>mArg={"attachments":[{"type":"video","jobid":"j77","objectId":"o77","isPassed":false}]};</script>`)
 			default:
@@ -276,7 +297,7 @@ int main(void) {
 		pyScript := filepath.Join(tmpDir, "ffi_test.py")
 		pyCode := `import base64, ctypes, json, ssl, sys, urllib.request
 
-lib_path, server_url = sys.argv[1], sys.argv[2]
+lib_path, server_url, ref_path = sys.argv[1], sys.argv[2], sys.argv[3]
 lib = ctypes.CDLL(lib_path)
 
 BUF_FREE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
@@ -289,10 +310,32 @@ TRANSPORT_FN = ctypes.CFUNCTYPE(
     ctypes.POINTER(BUF_FREE_FN),
     ctypes.c_void_p,
 )
+CACHE_LOAD_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.POINTER(ctypes.c_char_p),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(BUF_FREE_FN),
+    ctypes.c_void_p,
+)
+CACHE_STORE_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_int,
+    ctypes.c_void_p,
+)
 EVENT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p)
 
 lib.chaoxing_create_engine_with_hooks.argtypes = [ctypes.c_char_p, TRANSPORT_FN, ctypes.c_void_p, EVENT_FN, ctypes.c_void_p]
 lib.chaoxing_create_engine_with_hooks.restype = ctypes.c_void_p
+lib.chaoxing_create_engine_ex.argtypes = [
+    ctypes.c_char_p,
+    TRANSPORT_FN, ctypes.c_void_p,
+    CACHE_LOAD_FN, CACHE_STORE_FN, ctypes.c_void_p,
+    EVENT_FN, ctypes.c_void_p,
+]
+lib.chaoxing_create_engine_ex.restype = ctypes.c_void_p
 lib.chaoxing_invoke.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
 lib.chaoxing_invoke.restype = ctypes.c_void_p
 lib.chaoxing_start_job.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_char_p]
@@ -301,6 +344,14 @@ lib.chaoxing_poll_events.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_i
 lib.chaoxing_poll_events.restype = ctypes.c_void_p
 lib.chaoxing_close_engine.argtypes = [ctypes.c_int64]
 lib.chaoxing_close_engine.restype = ctypes.c_void_p
+lib.chaoxing_secretfont_status.argtypes = []
+lib.chaoxing_secretfont_status.restype = ctypes.c_void_p
+lib.chaoxing_load_secretfont_ref_file.argtypes = [ctypes.c_char_p]
+lib.chaoxing_load_secretfont_ref_file.restype = ctypes.c_void_p
+lib.chaoxing_load_secretfont_ref_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.chaoxing_load_secretfont_ref_bytes.restype = ctypes.c_void_p
+lib.chaoxing_release_secretfont_ref.argtypes = []
+lib.chaoxing_release_secretfont_ref.restype = ctypes.c_void_p
 lib.chaoxing_free_string.argtypes = [ctypes.c_void_p]
 lib.chaoxing_free_string.restype = None
 
@@ -356,6 +407,7 @@ cfg = json.dumps({
     "endpoints": {
         "course_list": server_url + "/courses",
         "catalog": server_url + "/catalog",
+        "study": server_url + "/study",
         "cards": server_url + "/cards",
     },
 }).encode("utf-8")
@@ -463,12 +515,73 @@ assert (not res_err2["ok"]) and res_err2["error"]["code"] == "upstream.interrupt
 closed_edge = take_json(lib.chaoxing_close_engine(eh))
 assert closed_edge["ok"], closed_edge
 assert len(buffers) == 0, f"unreleased edge buffers: {len(buffers)}"
+
+# 验证 chaoxing_create_engine_ex 的 HostCache 读写回调及缓冲释放，以及全局字形参考库 C 接口。
+cache_store = {}
+cache_stats = {"loads": 0, "hits": 0, "stores": 0}
+
+@CACHE_LOAD_FN
+def on_cache_load(key_ptr, out_entry, out_len, out_free, _ud):
+    cache_stats["loads"] += 1
+    key = key_ptr.decode("utf-8")
+    val = cache_store.get(key)
+    if val is None:
+        return 1
+    cache_stats["hits"] += 1
+    buf = ctypes.create_string_buffer(val, len(val))
+    buffers[ctypes.addressof(buf)] = buf
+    out_entry[0] = ctypes.cast(buf, ctypes.c_char_p)
+    out_len[0] = len(val)
+    out_free[0] = on_free
+    return 0
+
+@CACHE_STORE_FN
+def on_cache_store(key_ptr, entry_ptr, entry_len, _ud):
+    cache_stats["stores"] += 1
+    cache_store[key_ptr.decode("utf-8")] = ctypes.string_at(entry_ptr, entry_len)
+    return 0
+
+created_ex = take_json(lib.chaoxing_create_engine_ex(cfg, on_transport, None, on_cache_load, on_cache_store, None, EVENT_FN(0), None))
+assert created_ex["ok"], created_ex
+exh = created_ex["data"]["handle"]
+disc_params = json.dumps({"session": sess, "course": {"course_id": "77", "class_id": "88", "cpi": "99"}}).encode("utf-8")
+d1 = take_json(lib.chaoxing_invoke(exh, b"disc-1", b"course.discover", disc_params))
+assert d1["ok"], d1
+assert take_json(lib.chaoxing_close_engine(exh))["ok"]
+
+# 重建全新引擎共享同一宿主缓存字典，验证冷启动命中 on_cache_load 且缓冲全部释放。
+created_ex2 = take_json(lib.chaoxing_create_engine_ex(cfg, on_transport, None, on_cache_load, on_cache_store, None, EVENT_FN(0), None))
+assert created_ex2["ok"], created_ex2
+exh2 = created_ex2["data"]["handle"]
+d2 = take_json(lib.chaoxing_invoke(exh2, b"disc-2", b"course.discover", disc_params))
+assert d2["ok"], d2
+assert cache_stats["stores"] >= 1 and cache_stats["hits"] >= 1, cache_stats
+assert take_json(lib.chaoxing_close_engine(exh2))["ok"]
+assert len(buffers) == 0, f"unreleased cache buffers: {len(buffers)}"
+
+# 验证全局字形参考库文件加载、字节流加载、状态查询与释放。
+loaded_file = take_json(lib.chaoxing_load_secretfont_ref_file(ref_path.encode("utf-8")))
+assert loaded_file["ok"] and loaded_file["data"]["entry_count"] > 0, loaded_file
+st1 = take_json(lib.chaoxing_secretfont_status())
+assert st1["ok"] and st1["data"]["default_loaded"] is True, st1
+assert take_json(lib.chaoxing_release_secretfont_ref())["ok"]
+st2 = take_json(lib.chaoxing_secretfont_status())
+assert st2["ok"] and st2["data"]["default_loaded"] is False, st2
+
+with open(ref_path, "rb") as fp:
+    ref_bytes = fp.read()
+rbuf = ctypes.create_string_buffer(ref_bytes, len(ref_bytes))
+loaded_bytes = take_json(lib.chaoxing_load_secretfont_ref_bytes(ctypes.byref(rbuf), len(ref_bytes)))
+assert loaded_bytes["ok"] and loaded_bytes["data"]["entry_count"] > 0, loaded_bytes
+assert take_json(lib.chaoxing_release_secretfont_ref())["ok"]
+
 print(json.dumps({"ok": True, "events": len(events)}))
 `
 		if err := os.WriteFile(pyScript, []byte(pyCode), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		pyCmd := exec.Command(py, pyScript, libPath, server.URL)
+		refPath := filepath.Join("..", "internal", "secretfont", "secretfont_reference.bin.gz")
+		pyCmd := exec.Command(py, pyScript, libPath, server.URL, refPath)
 		out, err := pyCmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("Python ctypes FFI 端到端测试失败: %v\n%s", err, string(out))
