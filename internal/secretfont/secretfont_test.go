@@ -21,6 +21,15 @@ import (
 	"github.com/onprs/ByebyeOCS-Chaoxing/internal/htmlx"
 )
 
+func TestMain(m *testing.M) {
+	if !HasEmbeddedReference() {
+		if ref, err := LoadReferenceFile("secretfont_reference.bin.gz"); err == nil {
+			SetDefaultReference(ref)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func secretFontFixturePath(name string) string {
 	return filepath.Join("..", "..", "testdata", name)
 }
@@ -322,6 +331,8 @@ func TestSecretFontDecoderFallsBackToReference(t *testing.T) {
 	}
 	if _, err := decoder.decodeText(string(code)); err == nil {
 		t.Fatal("无法解码时必须返回错误")
+	} else if !errors.Is(err, ErrReferenceMissing) {
+		t.Fatalf("缺少参考库时必须返回 ErrReferenceMissing: %v", err)
 	}
 }
 
@@ -615,7 +626,15 @@ func TestSecretFontReferenceArtifactIsValidAndReproducible(t *testing.T) {
 	if !bytes.Equal(again, result) {
 		t.Fatal("同一环境下重复构建的压缩参考库不一致")
 	}
-	broken := bytes.Clone(secretReferenceData)
+	rawReference := secretReferenceData
+	if len(rawReference) == 0 {
+		var err error
+		rawReference, err = os.ReadFile("secretfont_reference.bin.gz")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := bytes.Clone(rawReference)
 	broken[len(broken)-5] ^= 1
 	if _, err := parseSecretFontReference(broken); err == nil {
 		t.Fatal("损坏参考库未被拒绝")

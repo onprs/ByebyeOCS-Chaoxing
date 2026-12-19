@@ -167,27 +167,68 @@ type Decoder struct {
 	lastMargin float64
 }
 
-// NewDecoder 解析页面内嵌加密字体并初始化按需解码器。
+// NewDecoder 解析页面内嵌加密字体并使用默认参考库初始化按需解码器。
 func NewDecoder(payload []byte) (*Decoder, error) {
+	return NewDecoderWithReference(payload, nil)
+}
+
+// NewDecoderWithReference 解析页面内嵌加密字体并使用指定参考库初始化按需解码器。
+// 当 ref 为 nil 时自动回退到进程级默认参考库。
+func NewDecoderWithReference(payload []byte, ref *Reference) (*Decoder, error) {
 	raw, err := secretFontBytes(payload)
 	if err != nil {
 		return nil, err
 	}
-	font, err := parseSecretFont(raw)
+	return NewDecoderFromFont(raw, ref)
+}
+
+// NewDecoderFromFont 从原始 TTF/OTF/WOFF 字形字节流初始化按需解码器，不依赖 HTML 包装。
+func NewDecoderFromFont(fontBytes []byte, ref *Reference) (*Decoder, error) {
+	normalized := normalizeSecretFontData(fontBytes)
+	if normalized == nil {
+		return nil, errors.New("内嵌字体数据无效或格式未支持")
+	}
+	font, err := parseSecretFont(normalized)
 	if err != nil {
 		return nil, err
 	}
 	if len(font.cmap) == 0 {
 		return nil, errors.New("字体没有可解码字形")
 	}
-	outline, _ := sfnt.Parse(raw)
-	reference := secretReference()
+	outline, _ := sfnt.Parse(normalized)
+	var reference *secretFontReference
+	if ref != nil {
+		reference = ref.inner
+	} else {
+		reference = secretReference()
+	}
 	index := secretFontIndex()
 	if reference == nil && len(index) == 0 {
-		return nil, errors.New("字形索引不可用")
+		return nil, fmt.Errorf("%w: 字形索引不可用", ErrReferenceMissing)
 	}
 	return &Decoder{signatures: map[rune]string{}, empty: map[rune]bool{}, index: index,
 		cache: map[rune]rune{}, font: font, outline: outline, reference: reference}, nil
+}
+
+// DecodeText 逐字还原混淆文本；遇到无法唯一确认的码点时返回错误，不做相似度猜测。
+func (d *Decoder) DecodeText(text string) (string, error) {
+	return d.decodeText(text)
+}
+
+// ResolvedCount 返回已成功解码的唯一码点数量。
+func (d *Decoder) ResolvedCount() int {
+	if d == nil {
+		return 0
+	}
+	return len(d.cache)
+}
+
+// EmptyCount 返回被识别为空白字形的码点数量。
+func (d *Decoder) EmptyCount() int {
+	if d == nil {
+		return 0
+	}
+	return len(d.empty)
 }
 
 type secretGlyphStatus int
@@ -257,9 +298,13 @@ func (d *Decoder) decodeText(text string) (string, error) {
 			// 平台字体用空字形表示空白字符，保留为空格与页面视觉一致。
 			builder.WriteRune(' ')
 		default:
-			if _, used := d.font.cmap[code]; !used && !isPrivateUseRune(code) {
+			_, used := d.font.cmap[code]
+			if !used && !isPrivateUseRune(code) {
 				builder.WriteRune(code)
 				continue
+			}
+			if used && d.reference == nil && d.lastReason == "缺少匹配轮廓" {
+				return "", fmt.Errorf("%w（%s）", ErrReferenceMissing, d.lastReason)
 			}
 			return "", fmt.Errorf("字形未收录（%s）", d.lastReason)
 		}
@@ -1076,9 +1121,14 @@ func woffToSFNT(data []byte) ([]byte, error) {
 // EnsureFont 在页面只引用外部样式字体时，取同域字体并内联，供统一解码使用。
 // 页面可能同时加载多个字体，逐个试解码，只有能完整还原文本的字体才会采用。
 func EnsureFont(ctx context.Context, payload []byte, pageURL *url.URL, fetcher AssetFetcher) ([]byte, bool) {
+	return EnsureFontWithReference(ctx, payload, pageURL, fetcher, nil)
+}
+
+// EnsureFontWithReference 使用指定参考库在外部样式表中探测并内联可用密文字体。
+func EnsureFontWithReference(ctx context.Context, payload []byte, pageURL *url.URL, fetcher AssetFetcher, ref *Reference) ([]byte, bool) {
 	hasInline := secretFontStyleBlock(payload) != nil
 	if hasInline {
-		decoder, err := NewDecoder(payload)
+		decoder, err := NewDecoderWithReference(payload, ref)
 		if err == nil && RewriteText(htmlx.Parse(payload), decoder) == nil && decoder.hasRemappedText() {
 			return payload, true
 		}
@@ -1088,7 +1138,7 @@ func EnsureFont(ctx context.Context, payload []byte, pageURL *url.URL, fetcher A
 	}
 	for _, font := range fetchSecretFontCandidates(ctx, payload, pageURL, fetcher) {
 		candidate := inlineSecretFontPayload(payload, font)
-		decoder, err := NewDecoder(candidate)
+		decoder, err := NewDecoderWithReference(candidate, ref)
 		if err != nil {
 			continue
 		}
