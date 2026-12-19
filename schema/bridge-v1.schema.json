@@ -1,0 +1,372 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/onprs/ByebyeOCS-Chaoxing/schema/bridge-v1.schema.json",
+  "title": "ByebyeOCS-Chaoxing Bridge Protocol v1",
+  "description": "跨编程体系（Android gomobile、C-ABI FFI、stdio JSON-RPC、HTTP/SSE Sidecar）共享的 v1 命令、事件与宿主传输契约。",
+  "type": "object",
+  "$defs": {
+    "FailureClass": {
+      "type": "string",
+      "enum": [
+        "transient",
+        "rate_limited",
+        "verification_required",
+        "identity_invalid",
+        "forbidden",
+        "capability_missing",
+        "invalid_task",
+        "permanent",
+        "answer_unavailable",
+        "submission_unknown",
+        "stopped",
+        "cancelled",
+        "platform_closed"
+      ]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "policy.capability_disabled",
+        "config.invalid",
+        "auth.invalid_credentials",
+        "auth.two_factor_required",
+        "auth.verification_required",
+        "session.invalid",
+        "session.expired",
+        "auth.probe_failed",
+        "auth.probe_namespace_mismatch",
+        "upstream.rate_limited",
+        "upstream.forbidden",
+        "upstream.unauthorized",
+        "upstream.unavailable",
+        "upstream.timeout",
+        "upstream.interrupted",
+        "upstream.blocked_url",
+        "upstream.response_too_large",
+        "protocol.unrecognized_structure",
+        "task.invalid",
+        "task.conflict",
+        "media.budget_exceeded",
+        "media.unsupported",
+        "work.closed",
+        "work.fingerprint_mismatch",
+        "work.answer_unavailable",
+        "work.submission_unknown",
+        "work.rejected",
+        "secretfont.decode_failed",
+        "secretfont.reference_missing",
+        "execution.stopped",
+        "execution.cancelled",
+        "bridge.invalid_request",
+        "bridge.unknown_method",
+        "bridge.handle_not_found",
+        "internal.error"
+      ]
+    },
+    "Error": {
+      "type": "object",
+      "required": ["code", "class", "retryable", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "class": { "$ref": "#/$defs/FailureClass" },
+        "retryable": { "type": "boolean" },
+        "retry_after_ms": { "type": "integer", "minimum": 0 },
+        "message": { "type": "string" },
+        "details": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "Envelope": {
+      "type": "object",
+      "required": ["schema_version", "ok"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "ok": { "type": "boolean" },
+        "data": {},
+        "error": { "$ref": "#/$defs/Error" }
+      }
+    },
+    "MethodName": {
+      "type": "string",
+      "enum": [
+        "meta.info",
+        "engine.capabilities",
+        "engine.stats",
+        "engine.update_pacing",
+        "cache.export",
+        "cache.import",
+        "auth.login",
+        "auth.probe_subject",
+        "auth.login_and_verify",
+        "session.encode",
+        "session.decode",
+        "course.list",
+        "course.discover",
+        "course.cover",
+        "task.check",
+        "media.prepare",
+        "media.step",
+        "document.execute",
+        "work.read",
+        "work.map_answer",
+        "work.prepare_submit",
+        "work.commit_submit",
+        "work.submit",
+        "offline.secretfont.status",
+        "offline.secretfont.load_ref",
+        "offline.secretfont.release_ref",
+        "offline.secretfont.decode_html",
+        "offline.secretfont.decode_font",
+        "offline.secretfont.signatures",
+        "offline.encrypt_login",
+        "offline.sign_progress",
+        "offline.parse.course_list",
+        "offline.parse.catalog",
+        "offline.parse.card_indexes",
+        "offline.parse.cards",
+        "offline.parse.work",
+        "offline.normalize_cover"
+      ]
+    },
+    "JobMethodName": {
+      "type": "string",
+      "enum": [
+        "job.media.run",
+        "job.course.discover"
+      ]
+    },
+    "Cookie": {
+      "type": "object",
+      "required": ["name", "value", "domain", "path"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": "string" },
+        "domain": { "type": "string" },
+        "path": { "type": "string" },
+        "secure": { "type": "boolean" },
+        "httpOnly": { "type": "boolean" },
+        "expires": { "type": "number" }
+      }
+    },
+    "Session": {
+      "type": "object",
+      "required": ["cookies", "user_agent", "authorized_by_user"],
+      "properties": {
+        "cookies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Cookie" }
+        },
+        "user_agent": { "type": "string" },
+        "authorized_by_user": { "type": "boolean" }
+      }
+    },
+    "EngineConfig": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "object",
+          "properties": {
+            "allow_login": { "type": "boolean", "default": false },
+            "allow_read": { "type": "boolean", "default": false },
+            "allow_execute": { "type": "boolean", "default": false },
+            "allow_submit_work": { "type": "boolean", "default": false }
+          }
+        },
+        "network": {
+          "type": "object",
+          "properties": {
+            "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+            "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 120000 },
+            "max_response_bytes": { "type": "integer", "minimum": 1, "maximum": 8388608 },
+            "proxy_url": { "type": "string" },
+            "use_system_proxy": { "type": "boolean", "default": false },
+            "allow_fake_ip": { "type": "boolean", "default": false },
+            "allow_private_networks": { "type": "boolean", "default": false },
+            "extra_root_ca_pems": { "type": "array", "items": { "type": "string" } },
+            "dns_servers": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "pacing": {
+          "type": "object",
+          "properties": {
+            "chapter_concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "request_interval_ms": { "type": "integer", "minimum": 50 },
+            "request_interval_floor_ms": { "type": "integer", "minimum": 0 },
+            "max_chapters": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        },
+        "execution": {
+          "type": "object",
+          "properties": {
+            "concurrency": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "max_duration_sec": { "type": "integer", "minimum": 60, "maximum": 86400 },
+            "confirm_grace_sec": { "type": "integer", "minimum": 1, "maximum": 1800 }
+          }
+        },
+        "endpoints": {
+          "type": "object",
+          "properties": {
+            "login": { "type": "string", "format": "uri" },
+            "course_list": { "type": "string", "format": "uri" },
+            "catalog": { "type": "string", "format": "uri" },
+            "cards": { "type": "string", "format": "uri" },
+            "study": { "type": "string", "format": "uri" },
+            "work": { "type": "string", "format": "uri" },
+            "work_submit": { "type": "string", "format": "uri" },
+            "account_profile": { "type": "string", "format": "uri" },
+            "school_org": { "type": "string", "format": "uri" }
+          }
+        },
+        "user_agent": { "type": "string" },
+        "secret_font_reference_path": { "type": "string" }
+      }
+    },
+    "HTTPRequest": {
+      "type": "object",
+      "required": ["method", "url"],
+      "properties": {
+        "method": { "type": "string" },
+        "url": { "type": "string", "format": "uri" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "body": { "type": "string", "contentEncoding": "base64" },
+        "follow_redirects": { "type": "boolean" },
+        "max_redirects": { "type": "integer" },
+        "timeout_ms": { "type": "integer" },
+        "max_response_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "HTTPResponse": {
+      "type": "object",
+      "required": ["status_code"],
+      "properties": {
+        "status_code": { "type": "integer" },
+        "final_url": { "type": "string" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "body": { "type": "string", "contentEncoding": "base64" }
+      }
+    },
+    "CourseRef": {
+      "type": "object",
+      "required": ["course_id", "class_id", "cpi"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "class_id": { "type": "string" },
+        "cpi": { "type": "string" },
+        "cycle_key": { "type": "string" }
+      }
+    },
+    "TaskRef": {
+      "type": "object",
+      "required": ["course", "chapter_id", "object_id"],
+      "properties": {
+        "card_index": { "type": "integer", "minimum": 0, "maximum": 31 },
+        "course": { "$ref": "#/$defs/CourseRef" },
+        "chapter_id": { "type": "string" },
+        "object_id": { "type": "string" },
+        "task_point_id": { "type": "string" }
+      }
+    },
+    "MediaPlan": {
+      "type": "object",
+      "required": [
+        "task",
+        "task_kind",
+        "media_type",
+        "user_id",
+        "report_url",
+        "other_info",
+        "rt",
+        "duration_sec",
+        "report_interval_sec",
+        "started_at",
+        "deadline_at",
+        "updated_session"
+      ],
+      "properties": {
+        "task": { "$ref": "#/$defs/TaskRef" },
+        "task_kind": { "type": "string", "enum": ["video", "audio"] },
+        "media_type": { "type": "string", "enum": ["Video", "Audio"] },
+        "user_id": { "type": "string" },
+        "cards_url": { "type": "string" },
+        "player_url": { "type": "string" },
+        "report_url": { "type": "string" },
+        "other_info": { "type": "string" },
+        "rt": { "type": "string" },
+        "att_duration": { "type": "string" },
+        "att_duration_enc": { "type": "string" },
+        "video_face_capture_enc": { "type": "string" },
+        "engine_info": { "type": "boolean" },
+        "duration_sec": { "type": "integer", "minimum": 1 },
+        "initial_position_sec": { "type": "integer", "minimum": 0 },
+        "current_position_sec": { "type": "integer", "minimum": 0 },
+        "report_interval_sec": { "type": "integer", "minimum": 30, "maximum": 300 },
+        "started_at": { "type": "string", "format": "date-time" },
+        "deadline_at": { "type": "string", "format": "date-time" },
+        "initial_reported": { "type": "boolean" },
+        "passed": { "type": "boolean" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "WorkSubmissionPlan": {
+      "type": "object",
+      "required": ["endpoint", "fingerprint", "already_submitted", "updated_session"],
+      "properties": {
+        "endpoint": { "type": "string" },
+        "referer": { "type": "string" },
+        "fingerprint": { "type": "string" },
+        "form": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "already_submitted": { "type": "boolean" },
+        "updated_session": { "$ref": "#/$defs/Session" }
+      }
+    },
+    "JobEvent": {
+      "type": "object",
+      "required": ["seq", "job_id", "method", "type", "timestamp"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "job_id": { "type": "string" },
+        "method": { "$ref": "#/$defs/JobMethodName" },
+        "type": {
+          "type": "string",
+          "enum": ["started", "observation", "completed", "failed", "cancelled"]
+        },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "payload": {},
+        "error": { "$ref": "#/$defs/Error" }
+      }
+    },
+    "JobPollResult": {
+      "type": "object",
+      "required": ["job_id", "method", "done", "status", "oldest_seq", "last_seq", "truncated", "events"],
+      "properties": {
+        "job_id": { "type": "string" },
+        "method": { "$ref": "#/$defs/JobMethodName" },
+        "done": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": ["running", "completed", "failed", "cancelled"]
+        },
+        "oldest_seq": { "type": "integer", "minimum": 0 },
+        "last_seq": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/JobEvent" }
+        }
+      }
+    }
+  }
+}
