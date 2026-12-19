@@ -8,8 +8,9 @@
 AGENTS.md
 
 # 构建产物与覆盖率
-build/
-dist/
+/build/
+/dist/
+/chaoxing-bridge
 *.exe
 *.out
 *.test

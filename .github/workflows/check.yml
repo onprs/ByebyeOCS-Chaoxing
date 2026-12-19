@@ -15,7 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            cgo: "1"
+          - os: windows-latest
+            cgo: "0"
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -33,15 +39,28 @@ jobs:
           go mod verify
           go mod tidy -diff
       - name: 静态检查
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags secretfont_external ./...
       - name: 单元测试（Linux 含竞态检测）
         if: runner.os == 'Linux'
-        run: go test -race ./...
+        run: |
+          go test -race ./...
+          go test -tags secretfont_external ./...
       - name: 单元测试（Windows）
         if: runner.os == 'Windows'
-        run: go test ./...
-      - name: 构建维护工具
-        run: go build ./tools/...
+        run: |
+          go test ./...
+          go test -tags secretfont_external ./...
+      - name: 构建跨语言薄壳与维护工具
+        run: |
+          go build ./cmd/... ./tools/...
+      - name: Android 交叉编译与 C-ABI 共享库验证（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -tags secretfont_external . ./protocol ./secretfont ./bridge ./mobile
+          CGO_ENABLED=1 go build -buildmode=c-shared -tags secretfont_external -o /tmp/libchaoxing.so ./cabi
+          test -f /tmp/libchaoxing.so && test -f /tmp/libchaoxing.h
       - name: 检查维护工具与字形脚本
         if: runner.os == 'Linux'
         run: |
