@@ -218,6 +218,14 @@ type courseListMetadata struct {
 	Closed   bool
 }
 
+func cleanCourseTeacher(raw string) string {
+	text := htmlx.CleanText(raw)
+	if strings.EqualFold(text, "null") || strings.EqualFold(text, "undefined") {
+		return ""
+	}
+	return text
+}
+
 func parseCourseMetadata(root *htmlx.Node, normalizeCoverURL func(string) string) map[string]courseListMetadata {
 	metadata := map[string]courseListMetadata{}
 	root.Walk(func(row *htmlx.Node) bool {
@@ -226,6 +234,7 @@ func parseCourseMetadata(root *htmlx.Node, normalizeCoverURL func(string) string
 		}
 		keys := map[string]bool{}
 		item := courseListMetadata{}
+		teacherSeen := false
 		row.Walk(func(node *htmlx.Node) bool {
 			if link := courseLinkPattern.FindString(node.Attr("href")); link != "" {
 				if target, err := url.Parse(html.UnescapeString(link)); err == nil {
@@ -245,10 +254,16 @@ func parseCourseMetadata(root *htmlx.Node, normalizeCoverURL func(string) string
 						item.Title = strings.TrimSpace(htmlx.NodeText(node))
 					}
 				}
-				if node.Tag == "p" && class == "color3" && item.Teacher == "" {
-					item.Teacher = strings.TrimSpace(node.Attr("title"))
-					if item.Teacher == "" {
-						item.Teacher = strings.TrimSpace(htmlx.NodeText(node))
+				if node.Tag == "p" && class == "color3" && !teacherSeen {
+					_, hasTitle := node.Attrs["title"]
+					rawTitle := htmlx.CleanText(node.Attr("title"))
+					rawText := htmlx.NodeText(node)
+					if hasTitle || rawTitle != "" || rawText != "" {
+						teacherSeen = true
+						item.Teacher = cleanCourseTeacher(rawTitle)
+						if item.Teacher == "" {
+							item.Teacher = cleanCourseTeacher(rawText)
+						}
 					}
 				}
 			}
@@ -488,18 +503,32 @@ func emptyCourseCatalog(root *htmlx.Node, course CourseRef) bool {
 
 func catalogPendingCount(row *htmlx.Node) (int, bool) {
 	value, known, invalid := 0, false, false
+	record := func(count int) {
+		if known && value != count {
+			invalid = true
+			return
+		}
+		value, known = count, true
+	}
 	row.Walk(func(node *htmlx.Node) bool {
-		if node != row && strings.HasPrefix(node.Attr("id"), "cur") && isDigits(strings.TrimPrefix(node.Attr("id"), "cur")) {
-			return false
+		if node != row {
+			if strings.HasPrefix(node.Attr("id"), "cur") && isDigits(strings.TrimPrefix(node.Attr("id"), "cur")) {
+				return false
+			}
+			if isHiddenWorkNode(node) {
+				return false
+			}
 		}
 		if node.HasClass("catalog_points_yi") {
 			count, err := strconv.Atoi(htmlx.NodeText(node))
-			if err != nil || count < 0 || known && value != count {
+			if err != nil || count < 0 {
 				invalid = true
 			} else {
-				value, known = count, true
+				record(count)
 			}
-			return false
+		}
+		if node.HasClass("catalog_state") && node.HasClass("icon_yiwanc") {
+			record(0)
 		}
 		return true
 	})
@@ -611,6 +640,9 @@ func ParseCardPage(payload []byte, cardIndex int) (CardPage, error) {
 	if value, ok := defaults["lastmodifytime"]; ok {
 		modifiedAt = int64(nonNegative(NumberValue(value)))
 	}
+	control, _ := config["control"].(bool)
+	ut := strings.TrimSpace(TextValue(config["ut"]))
+	studentControl := control && (ut == "" || strings.EqualFold(ut, "s"))
 	rawAttachments, ok := config["attachments"].([]any)
 	if !ok {
 		return CardPage{CardIndex: cardIndex, ModifiedAt: modifiedAt, Defaults: defaults}, nil
@@ -619,7 +651,7 @@ func ParseCardPage(payload []byte, cardIndex int) (CardPage, error) {
 	attachments := make([]Attachment, 0, len(rawAttachments))
 	for index, raw := range rawAttachments {
 		item := MapValue(raw)
-		taskPoint := TextValue(item["jobid"])
+		taskPoint := strings.TrimSpace(TextValue(item["jobid"]))
 		kind := AttachmentKind(item)
 		objectID := AttachmentObjectID(item, kind, taskPoint)
 		if objectID == "" {
@@ -631,6 +663,21 @@ func ParseCardPage(payload []byte, cardIndex int) (CardPage, error) {
 		if value, exists := item["isPassed"]; exists {
 			if boolean, ok := value.(bool); ok {
 				passed, passedKnown = boolean, true
+			}
+		}
+		if !passedKnown && taskPoint != "" {
+			if value, hasJob := item["job"]; hasJob {
+				if active, ok := value.(bool); ok {
+					if active {
+						if kind != "quiz" {
+							passed, passedKnown = false, true
+						}
+					} else {
+						passed, passedKnown = true, true
+					}
+				}
+			} else if studentControl {
+				passed, passedKnown = true, true
 			}
 		}
 		title := FirstText(item["name"], item["title"])

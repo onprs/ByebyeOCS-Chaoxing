@@ -658,3 +658,338 @@ func TestCoverFetchDoesNotBlockCourseDiscoveryRateLimit(t *testing.T) {
 		t.Fatalf("封面拉取不应占用或污染主站 API 限流计数: %+v", stats)
 	}
 }
+
+func TestDiscoverCourseAndCheckTaskWithJobControlAndCatalogCompleted(t *testing.T) {
+	var catalogCalls, workCalls atomic.Int32
+	workSubmitted := atomic.Bool{}
+	workSubmitted.Store(true)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/courselist":
+			io.WriteString(w, `<div class="course-list">
+				<div class="course">
+					<a href="/visit/stucoursemiddle?courseid=101&amp;clazzid=202&amp;cpi=303"><span class="course-name" title="课程甲"></span></a>
+					<p class="color3" title="null">null</p>
+					<p class="color3">开课时间：2026-09-01</p>
+				</div>
+				<div class="course">
+					<a href="/visit/stucoursemiddle?courseid=102&amp;clazzid=203&amp;cpi=304"><span class="course-name" title="课程乙"></span></a>
+					<p class="color3" title="张老师">张老师</p>
+				</div>
+			</div>`)
+		case "/catalog":
+			catalogCalls.Add(1)
+			io.WriteString(w, `<input id="courseId" value="101"><input id="clazzId" value="202"><input id="cpi" value="303">
+			<div class="catalog_level"><ul>
+				<li>
+					<div class="chapter_item" id="cur5001" onclick="toOld('101','5001','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.1</span>混合状态章</div>
+						<span class="catalog_points_yi">3</span>
+					</div>
+				</li>
+				<li>
+					<div class="chapter_item" id="cur5002" onclick="toOld('101','5002','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.2</span>目录已完成多任务点章</div>
+						<div class="catalog_task">
+							<div class="catalog_state icon_yiwanc catalog_tishi56">
+								<span class="bntHoverTips">已完成<i></i></span>
+							</div>
+						</div>
+					</div>
+				</li>
+			</ul></div>`)
+		case "/cards":
+			switch r.URL.Query().Get("knowledgeid") {
+			case "5001":
+				io.WriteString(w, `<script>var mArg = {
+					"control": true,
+					"ut": "s",
+					"defaults": {"lastmodifytime": 777, "knowledgeid": "5001", "cpi": "303", "ktoken": "ktoken1"},
+					"attachments": [
+						{"type":"document","jobid":"doc-done-1","property":{"objectid":"obj-doc-done","jobid":"doc-done-1","name":"已完成文档.docx"}},
+						{"type":"document","job":true,"jobid":"doc-pending-1","property":{"objectid":"obj-doc-pending","jobid":"doc-pending-1","name":"待完成文档.pdf"}},
+						{"type":"video","job":true,"objectId":"obj-vid-unstarted","jobid":"vid-pending-1"},
+						{"type":"workid","jobid":"work-done-1","property":{"jobid":"work-done-1","title":"已完成测验"}},
+						{"type":"workid","job":true,"jobid":"work-pending-1","enc":"workenc","property":{"jobid":"work-pending-1","title":"待批阅测验"}},
+						{"type":"document","objectId":"obj-plain","property":{"name":"普通参考资料.pdf"}}
+					]
+				};</script>`)
+			case "5002":
+				io.WriteString(w, `<script>var mArg = {
+					"defaults": {"lastmodifytime": 777, "knowledgeid": "5002", "cpi": "303"},
+					"attachments": [
+						{"type":"document","jobid":"doc-cat-1","property":{"objectid":"obj-cat-doc1","name":"目录推导文档1"}},
+						{"type":"workid","jobid":"work-cat-2","property":{"title":"目录推导测验2"}},
+						{"type":"document","objectId":"obj-cat-plain","property":{"name":"普通资料不推导"}}
+					]
+				};</script>`)
+			default:
+				http.NotFound(w, r)
+			}
+		case "/work":
+			workCalls.Add(1)
+			if workSubmitted.Load() {
+				io.WriteString(w, `<html><body><div class="TiMu singleQuesId" data="110001"><div class="Zy_TItle">1. 测验题</div></div><div>本次成绩 95 分 我的答案 A 正确答案 A</div></body></html>`)
+			} else {
+				io.WriteString(w, `<html><body><form id="form1"><input name="workAnswerId" value="1"><div class="TiMu singleQuesId" data="110001"><div class="Zy_TItle">1. 测验题</div><input type="radio" name="answer110001" value="A"></div></form></body></html>`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := chaoxingtest.NewClient(t, chaoxing.ClientOptions{
+		Capabilities: chaoxing.CapabilitiesConfig{AllowRead: true},
+		Network:      chaoxing.NetworkOptions{AllowedHosts: []string{"127.0.0.1"}},
+		Pacing:       chaoxing.PacingConfig{RequestIntervalMs: 20, RequestBurst: 6},
+		Endpoints: chaoxing.Endpoints{
+			CourseList: server.URL + "/courselist",
+			Catalog:    server.URL + "/catalog",
+			Cards:      server.URL + "/cards",
+			Work:       server.URL + "/work",
+		},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session := testSession()
+
+	// 1. 验证课程列表字面量 null 教师名清洗。
+	listRes, err := client.ListCourses(context.Background(), session)
+	if err != nil || len(listRes.Courses) != 2 {
+		t.Fatalf("ListCourses 失败: %+v / %v", listRes, err)
+	}
+	if listRes.Courses[0].Teacher != "" || listRes.Courses[1].Teacher != "张老师" {
+		t.Fatalf("课程教师名清洗不符合预期: %+v", listRes.Courses)
+	}
+
+	// 2. 验证 DiscoverCourse 与 DiscoverCourseWithHint 的完成态识别与目录推导。
+	verifySnapshot := func(label string, snap chaoxing.CourseSnapshot) {
+		t.Helper()
+		if len(snap.Chapters) != 2 {
+			t.Fatalf("%s 章节数量错误: %+v", label, snap.Chapters)
+		}
+		ch1ByObj := map[string]chaoxing.Attachment{}
+		for _, att := range snap.Chapters[0].Attachments {
+			ch1ByObj[att.ObjectID] = att
+		}
+		assertAtt := func(m map[string]chaoxing.Attachment, obj string, wantPassed, wantKnown bool) {
+			t.Helper()
+			got, ok := m[obj]
+			if !ok {
+				t.Fatalf("%s 缺少附件 %s", label, obj)
+			}
+			if got.Passed != wantPassed || got.PassedKnown != wantKnown {
+				t.Fatalf("%s 附件 %s 完成态错误: got=(passed=%t, known=%t) want=(passed=%t, known=%t)",
+					label, obj, got.Passed, got.PassedKnown, wantPassed, wantKnown)
+			}
+		}
+		assertAtt(ch1ByObj, "obj-doc-done", true, true)
+		assertAtt(ch1ByObj, "obj-doc-pending", false, true)
+		assertAtt(ch1ByObj, "obj-vid-unstarted", false, true)
+		assertAtt(ch1ByObj, "work-done-1", true, true)
+		assertAtt(ch1ByObj, "work-pending-1", false, false)
+		assertAtt(ch1ByObj, "obj-plain", false, false)
+
+		ch2ByObj := map[string]chaoxing.Attachment{}
+		for _, att := range snap.Chapters[1].Attachments {
+			ch2ByObj[att.ObjectID] = att
+		}
+		assertAtt(ch2ByObj, "obj-cat-doc1", true, true)
+		assertAtt(ch2ByObj, "work-cat-2", true, true)
+		assertAtt(ch2ByObj, "obj-cat-plain", false, false)
+	}
+
+	snap, err := client.DiscoverCourse(context.Background(), session, catalogTestRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifySnapshot("DiscoverCourse", snap)
+
+	hintedSnap, err := client.DiscoverCourseWithHint(context.Background(), session, catalogTestRef, snap.StructureHint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifySnapshot("DiscoverCourseWithHint", hintedSnap)
+
+	// 3. 验证 CheckTask：已完成文档、未完成文档、待批阅/未提交测验（触发 checkWorkSubmitted）、目录 icon_yiwanc 推导。
+	docDoneCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5001", CardIndex: 0, ObjectID: "obj-doc-done", TaskPointID: "doc-done-1",
+	})
+	if err != nil || docDoneCheck.Check.Status != chaoxing.CheckConfirmed || !docDoneCheck.Check.Passed {
+		t.Fatalf("已完成文档 CheckTask 应确认完成: %+v / %v", docDoneCheck, err)
+	}
+
+	docPendingCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5001", CardIndex: 0, ObjectID: "obj-doc-pending", TaskPointID: "doc-pending-1",
+	})
+	if err != nil || docPendingCheck.Check.Status != chaoxing.CheckUnconfirmed || docPendingCheck.Check.Passed {
+		t.Fatalf("未完成文档 CheckTask 应返回未确认: %+v / %v", docPendingCheck, err)
+	}
+
+	catalogBeforeQuiz := catalogCalls.Load()
+	quizSubmittedCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5001", CardIndex: 0, ObjectID: "work-pending-1", TaskPointID: "work-pending-1",
+	})
+	if err != nil || quizSubmittedCheck.Check.Status != chaoxing.CheckConfirmed || !quizSubmittedCheck.Check.Passed || quizSubmittedCheck.Check.Source != "chaoxing.work" {
+		t.Fatalf("待批阅测验（已提交）应触发 checkWorkSubmitted 并确认完成: %+v / %v", quizSubmittedCheck, err)
+	}
+	if workCalls.Load() != 1 || catalogCalls.Load() != catalogBeforeQuiz {
+		t.Fatalf("测验 CheckTask 应仅走 checkWorkSubmitted 而不多余拉取目录: work=%d catalogDelta=%d",
+			workCalls.Load(), catalogCalls.Load()-catalogBeforeQuiz)
+	}
+
+	workSubmitted.Store(false)
+	quizUnsubmitCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5001", CardIndex: 0, ObjectID: "work-pending-1", TaskPointID: "work-pending-1",
+	})
+	if err != nil || quizUnsubmitCheck.Check.Status != chaoxing.CheckUnconfirmed || quizUnsubmitCheck.Check.Passed || quizUnsubmitCheck.Check.Source != "chaoxing.work" {
+		t.Fatalf("未提交测验 CheckTask 应返回未确认: %+v / %v", quizUnsubmitCheck, err)
+	}
+	if workCalls.Load() != 2 {
+		t.Fatalf("未提交测验未触发 checkWorkSubmitted: work=%d", workCalls.Load())
+	}
+
+	catCompletedDocCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5002", CardIndex: 0, ObjectID: "obj-cat-doc1", TaskPointID: "doc-cat-1",
+	})
+	if err != nil || catCompletedDocCheck.Check.Status != chaoxing.CheckConfirmed || !catCompletedDocCheck.Check.Passed {
+		t.Fatalf("无 control 的文档任务点应经由目录 icon_yiwanc 确认完成: %+v / %v", catCompletedDocCheck, err)
+	}
+
+	// 省略 TaskPointID 的测验核验应自动回填任务点标识并命中 checkWorkSubmitted。
+	workSubmitted.Store(true)
+	quizOmitTaskIDCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "5001", CardIndex: 0, ObjectID: "work-pending-1",
+	})
+	if err != nil || quizOmitTaskIDCheck.Check.Status != chaoxing.CheckConfirmed || !quizOmitTaskIDCheck.Check.Passed || quizOmitTaskIDCheck.Check.Source != "chaoxing.work" {
+		t.Fatalf("省略 TaskPointID 的测验核验应自动回填并确认已提交: %+v / %v", quizOmitTaskIDCheck, err)
+	}
+}
+
+func TestDiscoverAndCheckTaskCatalogConflictAndSingleQuizGuard(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/catalog":
+			io.WriteString(w, `<input id="courseId" value="101"><input id="clazzId" value="202"><input id="cpi" value="303">
+			<div class="catalog_level"><ul>
+				<li>
+					<div class="chapter_item" id="cur6001" onclick="toOld('101','6001','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.1</span>目录完成但卡片含未完成项</div>
+						<div class="catalog_state icon_yiwanc"><span>已完成</span></div>
+					</div>
+				</li>
+				<li>
+					<div class="chapter_item" id="cur6002" onclick="toOld('101','6002','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.2</span>单测验待批阅章</div>
+						<span class="catalog_points_yi">1</span>
+					</div>
+				</li>
+				<li>
+					<div class="chapter_item" id="cur6003" onclick="toOld('101','6003','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.3</span>单文档无control待完成章</div>
+						<span class="catalog_points_yi">1</span>
+					</div>
+				</li>
+				<li>
+					<div class="chapter_item" id="cur6004" onclick="toOld('101','6004','202')">
+						<div class="catalog_name"><span class="catalog_sbar">1.4</span>计数超出任务点数的章</div>
+						<span class="catalog_points_yi">3</span>
+					</div>
+				</li>
+			</ul></div>`)
+		case "/cards":
+			switch r.URL.Query().Get("knowledgeid") {
+			case "6001":
+				// 卡片中存在明确未完成视频，同时存在无 control 的未知文档与 job:true 测验；目录却返回 icon_yiwanc。
+				io.WriteString(w, `<script>var mArg = {
+					"defaults": {"knowledgeid": "6001", "cpi": "303"},
+					"attachments": [
+						{"type":"video","objectId":"v-unpassed","jobid":"job-v1","isPassed":false},
+						{"type":"document","jobid":"job-doc-unknown","property":{"objectid":"obj-doc-unknown"}},
+						{"type":"workid","job":true,"jobid":"work-6001"}
+					]
+				};</script>`)
+			case "6002":
+				io.WriteString(w, `<script>var mArg = {
+					"control": true,
+					"ut": "s",
+					"defaults": {"knowledgeid": "6002", "cpi": "303"},
+					"attachments": [
+						{"type":"workid","job":true,"jobid":"work-single","property":{"title":"单测验章"}}
+					]
+				};</script>`)
+			case "6003":
+				io.WriteString(w, `<script>var mArg = {
+					"defaults": {"knowledgeid": "6003", "cpi": "303"},
+					"attachments": [
+						{"type":"document","jobid":"doc-single","property":{"objectid":"obj-doc-single"}}
+					]
+				};</script>`)
+			case "6004":
+				io.WriteString(w, `<script>var mArg = {
+					"defaults": {"knowledgeid": "6004", "cpi": "303"},
+					"attachments": [
+						{"type":"document","jobid":"doc-mismatch","property":{"objectid":"obj-doc-mismatch"}}
+					]
+				};</script>`)
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := testClient(t, server)
+	session := testSession()
+
+	snap, err := client.DiscoverCourse(context.Background(), session, catalogTestRef)
+	if err != nil || len(snap.Chapters) != 4 {
+		t.Fatalf("DiscoverCourse 失败: %+v / %v", snap, err)
+	}
+
+	// 6001：目录 Pending=0 与卡片明确未完成冲突，绝不可把未知文档或测验误标为已完成。
+	for _, att := range snap.Chapters[0].Attachments {
+		switch att.ObjectID {
+		case "v-unpassed":
+			if !att.PassedKnown || att.Passed {
+				t.Fatalf("6001 明确未完成视频状态错误: %+v", att)
+			}
+		case "obj-doc-unknown", "work-6001":
+			if att.PassedKnown || att.Passed {
+				t.Fatalf("6001 目录与卡片冲突时不应误判 %s 为已完成: %+v", att.ObjectID, att)
+			}
+		}
+	}
+
+	// 6002：单测验章在 Pending=1 时保留 PassedKnown=false，避免把待批阅测验误覆写为确认未完成。
+	if got := snap.Chapters[1].Attachments[0]; got.PassedKnown || got.Passed {
+		t.Fatalf("6002 单测验章不应凭目录待完成数覆写 PassedKnown: %+v", got)
+	}
+
+	// 6003：单文档无 control 且目录 Pending=1，应推导为确认未完成。
+	if got := snap.Chapters[2].Attachments[0]; !got.PassedKnown || got.Passed {
+		t.Fatalf("6003 单文档无 control 应推导为确认未完成: %+v", got)
+	}
+
+	// 6004：目录 Pending=3 超出卡片任务点总数 1，保持未知。
+	if got := snap.Chapters[3].Attachments[0]; got.PassedKnown || got.Passed {
+		t.Fatalf("6004 目录计数大于任务点数时不应强行推导: %+v", got)
+	}
+
+	// CheckTask 对 6001 的未知文档也不应因矛盾的目录 icon_yiwanc 返回 CheckConfirmed。
+	conflictCheck, err := client.CheckTask(context.Background(), session, chaoxing.TaskRef{
+		Course: catalogTestRef, ChapterID: "6001", CardIndex: 0, ObjectID: "obj-doc-unknown", TaskPointID: "job-doc-unknown",
+	})
+	if err != nil || conflictCheck.Check.Status != chaoxing.CheckUnknown || conflictCheck.Check.Passed {
+		t.Fatalf("目录与卡片存在未完成冲突时 CheckTask 应返回未知而非确认完成: %+v / %v", conflictCheck, err)
+	}
+}

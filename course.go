@@ -333,7 +333,7 @@ func (c *Client) discoverChaptersFromCatalog(
 		return CourseSnapshot{}, err
 	}
 
-	// 阶段 3：按章节原始顺序组装附件、核对冲突、推导单任务点完成态，并在 Hint 验证通过后回填缓存。
+	// 阶段 3：按章节原始顺序组装附件、核对冲突、结合目录待完成计数推导任务点完成态，并在 Hint 验证通过后回填缓存。
 	for _, chIdx := range activeChapters {
 		chapterID := chapters[chIdx].ChapterID
 		state := states[chIdx]
@@ -342,16 +342,27 @@ func (c *Client) discoverChaptersFromCatalog(
 			return CourseSnapshot{}, err
 		}
 		taskPointCount := 0
+		knownUnpassedCount := 0
 		for _, attachment := range attachments {
 			if attachment.TaskPointID != "" {
 				taskPointCount++
+				if attachment.PassedKnown && !attachment.Passed {
+					knownUnpassedCount++
+				}
 			}
 		}
-		for itemIndex := range attachments {
-			item := &attachments[itemIndex]
-			if !item.PassedKnown && taskPointCount == 1 {
-				if count, ok := catalog.Pending[chapterID]; ok {
-					item.PassedKnown, item.Passed = true, count == 0
+		if count, ok := catalog.Pending[chapterID]; ok {
+			for itemIndex := range attachments {
+				item := &attachments[itemIndex]
+				if item.PassedKnown || item.TaskPointID == "" {
+					continue
+				}
+				if count == 0 {
+					if knownUnpassedCount == 0 {
+						item.PassedKnown, item.Passed = true, true
+					}
+				} else if taskPointCount == 1 && count == 1 && item.Kind != "quiz" {
+					item.PassedKnown, item.Passed = true, false
 				}
 			}
 		}
@@ -532,16 +543,10 @@ func (c *Client) checkTaskWithScope(ctx context.Context, scope *SessionScope, re
 	if err != nil {
 		return TaskCheckResult{Check: TaskCheck{Status: CheckUnknown}, UpdatedSession: scope.Session()}, err
 	}
-	pending := map[string]int{}
-	for _, attachment := range page.Attachments {
-		if attachment.ObjectID == ref.ObjectID && attachment.TaskPointID == ref.TaskPointID && !attachment.PassedKnown {
-			catalog, catErr := c.readCatalog(ctx, scope, ref.Course)
-			if catErr != nil {
-				return TaskCheckResult{Check: TaskCheck{Status: CheckUnknown}, UpdatedSession: scope.Session()}, catErr
-			}
-			if val, known := catalog.Pending[ref.ChapterID]; known {
-				pending[ref.ChapterID] = val
-			}
+	pageHasKnownUnpassed := false
+	for _, item := range page.Attachments {
+		if item.TaskPointID != "" && item.PassedKnown && !item.Passed {
+			pageHasKnownUnpassed = true
 			break
 		}
 	}
@@ -567,8 +572,12 @@ func (c *Client) checkTaskWithScope(ctx context.Context, scope *SessionScope, re
 			check.Passed = attachment.Passed
 			return TaskCheckResult{Check: check, UpdatedSession: scope.Session()}, nil
 		}
-		if attachment.Kind == "quiz" {
-			submitted, reason, workErr := c.checkWorkSubmitted(ctx, scope, ref)
+		if attachment.Kind == "quiz" && attachment.TaskPointID != "" {
+			workRef := ref
+			if workRef.TaskPointID == "" {
+				workRef.TaskPointID = attachment.TaskPointID
+			}
+			submitted, reason, workErr := c.checkWorkSubmitted(ctx, scope, workRef)
 			if workErr != nil {
 				return TaskCheckResult{
 					Check:          TaskCheck{Status: CheckUnknown, CheckedAt: c.now().UTC(), Source: "chaoxing.work"},
@@ -588,13 +597,25 @@ func (c *Client) checkTaskWithScope(ctx context.Context, scope *SessionScope, re
 			workCheck.Status = CheckUnconfirmed
 			return TaskCheckResult{Check: workCheck, UpdatedSession: scope.Session()}, nil
 		}
-		if value, pendingKnown := pending[ref.ChapterID]; pendingKnown {
-			check.Status = CheckUnconfirmed
-			if value == 0 {
-				check.Status = CheckConfirmed
-				check.Passed = true
+		if attachment.TaskPointID != "" {
+			catalog, catErr := c.readCatalog(ctx, scope, ref.Course)
+			if catErr != nil {
+				return TaskCheckResult{Check: TaskCheck{Status: CheckUnknown}, UpdatedSession: scope.Session()}, catErr
 			}
-			return TaskCheckResult{Check: check, UpdatedSession: scope.Session()}, nil
+			if value, pendingKnown := catalog.Pending[ref.ChapterID]; pendingKnown {
+				if value == 0 {
+					if pageHasKnownUnpassed {
+						check.Status = CheckUnknown
+						check.Note = "目录完成状态与当前卡片任务点冲突"
+						return TaskCheckResult{Check: check, UpdatedSession: scope.Session()}, nil
+					}
+					check.Status = CheckConfirmed
+					check.Passed = true
+					return TaskCheckResult{Check: check, UpdatedSession: scope.Session()}, nil
+				}
+				check.Status = CheckUnconfirmed
+				return TaskCheckResult{Check: check, UpdatedSession: scope.Session()}, nil
+			}
 		}
 		check.Status = CheckUnknown
 		check.Note = "任务卡片没有明确的完成字段"

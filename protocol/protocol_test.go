@@ -136,6 +136,102 @@ func TestParseCardsAndTaskPointRules(t *testing.T) {
 	}
 }
 
+func TestParseCardPageJobAndControlCompletion(t *testing.T) {
+	controlPage := []byte(`<script>var mArg = {
+		"control": true,
+		"ut": "s",
+		"attachments": [
+			{"type":"document","jobid":"doc-done-1","property":{"objectid":"obj-doc-done","jobid":"doc-done-1","name":"已完成文档.docx"}},
+			{"type":"pdf","jobid":"doc-done-false","job":false,"property":{"objectid":"obj-doc-false","name":"显式完成文档.pdf"}},
+			{"type":"document","job":true,"jobid":"doc-pending-1","property":{"objectid":"obj-doc-pending","jobid":"doc-pending-1","name":"待完成文档.pdf"}},
+			{"type":"video","job":true,"objectId":"obj-vid-unstarted","jobid":"vid-pending-1"},
+			{"type":"video","job":true,"isPassed":false,"objectId":"obj-vid-half","jobid":"vid-half-1","playTime":12000},
+			{"type":"video","isPassed":true,"objectId":"obj-vid-done","jobid":"vid-done-1"},
+			{"type":"workid","jobid":"work-done-1","property":{"jobid":"work-done-1","title":"已完成测验"}},
+			{"type":"workid","job":false,"jobid":"work-done-false","property":{"jobid":"work-done-false","title":"显式完成测验"}},
+			{"type":"workid","job":true,"jobid":"work-pending-1","property":{"jobid":"work-pending-1","title":"待完成测验"}},
+			{"type":"document","objectId":"obj-plain-doc","property":{"name":"普通资料.pdf"}}
+		]
+	};</script>`)
+	card, err := ParseCardPage(controlPage, 0)
+	if err != nil {
+		t.Fatalf("解析 control=true 卡片失败: %v", err)
+	}
+	type wantState struct {
+		kind        string
+		passed      bool
+		passedKnown bool
+		taskPoint   string
+	}
+	wantByObj := map[string]wantState{
+		"obj-doc-done":      {"document", true, true, "doc-done-1"},
+		"obj-doc-false":     {"document", true, true, "doc-done-false"},
+		"obj-doc-pending":   {"document", false, true, "doc-pending-1"},
+		"obj-vid-unstarted": {"video", false, true, "vid-pending-1"},
+		"obj-vid-half":      {"video", false, true, "vid-half-1"},
+		"obj-vid-done":      {"video", true, true, "vid-done-1"},
+		"work-done-1":       {"quiz", true, true, "work-done-1"},
+		"work-done-false":   {"quiz", true, true, "work-done-false"},
+		"work-pending-1":    {"quiz", false, false, "work-pending-1"},
+		"obj-plain-doc":     {"document", false, false, ""},
+	}
+	if len(card.Attachments) != len(wantByObj) {
+		t.Fatalf("附件数量不匹配: got=%d want=%d", len(card.Attachments), len(wantByObj))
+	}
+	for _, att := range card.Attachments {
+		want, ok := wantByObj[att.ObjectID]
+		if !ok {
+			t.Fatalf("未预期附件: %+v", att)
+		}
+		if att.Kind != want.kind || att.Passed != want.passed || att.PassedKnown != want.passedKnown || att.TaskPointID != want.taskPoint {
+			t.Fatalf("附件 %s 状态错误: got={kind:%s passed:%t known:%t jobid:%s} want=%+v",
+				att.ObjectID, att.Kind, att.Passed, att.PassedKnown, att.TaskPointID, want)
+		}
+	}
+
+	// 无 control（或 control: false）及非学生视角（ut: "t"）时，缺失 job 不得误判为已完成；显式 job 仍按规则解析。
+	for _, prefix := range []string{`{"attachments":[`, `{"control":false,"attachments":[`, `{"control":true,"ut":"t","attachments":[`} {
+		noControlPage := []byte(`var mArg = ` + prefix + `
+			{"type":"document","jobid":"doc-unknown","property":{"objectid":"obj-doc-unknown"}},
+			{"type":"workid","jobid":"work-unknown"},
+			{"type":"document","job":true,"jobid":"doc-active","property":{"objectid":"obj-doc-active"}},
+			{"type":"document","job":false,"jobid":"doc-finished","property":{"objectid":"obj-doc-finished"}},
+			{"type":"workid","job":true,"jobid":"work-active"}
+		]};`)
+		res, parseErr := ParseCardPage(noControlPage, 1)
+		if parseErr != nil || len(res.Attachments) != 5 {
+			t.Fatalf("非学生 control 页面解析失败: %+v / %v", res, parseErr)
+		}
+		expectations := []struct {
+			obj         string
+			passed      bool
+			passedKnown bool
+		}{
+			{"obj-doc-unknown", false, false},
+			{"work-unknown", false, false},
+			{"obj-doc-active", false, true},
+			{"obj-doc-finished", true, true},
+			{"work-active", false, false},
+		}
+		for i, exp := range expectations {
+			got := res.Attachments[i]
+			if got.ObjectID != exp.obj || got.Passed != exp.passed || got.PassedKnown != exp.passedKnown {
+				t.Fatalf("非学生 control 页面附件 %d 错误: got=%+v want=%+v", i, got, exp)
+			}
+		}
+	}
+
+	// 纯空白 jobid 不得被视为任务点或凭 control=true 判为已完成。
+	blankJobPage := []byte(`var mArg = {"control":true,"ut":"s","attachments":[{"type":"document","jobid":"   ","property":{"objectid":"obj-blank-job"}}]};`)
+	blankCard, err := ParseCardPage(blankJobPage, 0)
+	if err != nil || len(blankCard.Attachments) != 1 {
+		t.Fatalf("空白 jobid 页面解析失败: %+v / %v", blankCard, err)
+	}
+	if blankCard.Attachments[0].TaskPointID != "" || blankCard.Attachments[0].Passed || blankCard.Attachments[0].PassedKnown {
+		t.Fatalf("空白 jobid 不应被识别为已完成任务点: %+v", blankCard.Attachments[0])
+	}
+}
+
 func TestParseCardsStringPayloadAndEmptyCards(t *testing.T) {
 	page := []byte(`<script>window.mArg = "{\"attachments\":[{\"objectId\":\"v1\",\"jobid\":\"1\"}]}";</script>`)
 	config, err := ParseCardsConfig(page)
@@ -270,6 +366,100 @@ func TestCatalogHierarchyClosedAndErrors(t *testing.T) {
 	}
 }
 
+func TestParseCourseCatalogCompletedIconPending(t *testing.T) {
+	page := `<input id="courseId" value="101"><input id="clazzId" value="202"><input id="cpi" value="303">
+	<div class="catalog_level"><ul>
+		<li>
+			<div class="chapter_item" id="cur701" onclick="toOld('101','701','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.1</span>已完成章节</div>
+				<div class="catalog_task">
+					<div class="catalog_state icon_yiwanc catalog_tishi56">
+						<span class="bntHoverTips">已完成<i></i></span>
+					</div>
+				</div>
+			</div>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur702" onclick="toOld('101','702','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.2</span>冲突状态章节</div>
+				<span class="catalog_points_yi">2</span>
+				<div class="catalog_state icon_yiwanc"><span class="bntHoverTips">已完成</span></div>
+			</div>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur703" onclick="toOld('101','703','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.3</span>一致零计数章节</div>
+				<span class="catalog_points_yi">0</span>
+				<div class="catalog_state icon_yiwanc"><span class="bntHoverTips">已完成</span></div>
+			</div>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur704">
+				<div class="catalog_name"><span class="catalog_sbar">1.4</span>关闭章节</div>
+				<div class="catalog_state icon-bukaifang"><span>已关闭</span></div>
+				<div class="catalog_state icon_yiwanc"><span>已完成</span></div>
+			</div>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur705" onclick="toOld('101','705','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.5</span>父章节无徽章</div>
+			</div>
+			<ul><li>
+				<div class="chapter_item" id="cur706" onclick="toOld('101','706','202')">
+					<div class="catalog_name"><span class="catalog_sbar">1.5.1</span>已完成子章节</div>
+					<div class="catalog_state icon_yiwanc"><span>已完成</span></div>
+				</div>
+			</li></ul>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur707" onclick="toOld('101','707','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.6</span>隐藏完成图标章节</div>
+				<span class="catalog_points_yi">2</span>
+				<div class="catalog_state icon_yiwanc" style="display: none"><span>已完成</span></div>
+				<template><div class="catalog_state icon_yiwanc"><span>已完成</span></div></template>
+			</div>
+		</li>
+		<li>
+			<div class="chapter_item" id="cur708" onclick="toOld('101','708','202')">
+				<div class="catalog_name"><span class="catalog_sbar">1.7</span>仅隐藏图标无任务章节</div>
+				<div style="visibility: hidden"><div class="catalog_state icon_yiwanc"><span>已完成</span></div></div>
+			</div>
+		</li>
+	</ul></div>`
+
+	catalog, err := ParseCourseCatalog([]byte(page), catalogTestRef, 300)
+	if err != nil || len(catalog.Chapters) != 8 {
+		t.Fatalf("目录解析失败: %+v / %v", catalog, err)
+	}
+	if val, ok := catalog.Pending["701"]; !ok || val != 0 {
+		t.Fatalf("icon_yiwanc 已完成章节未写入 Pending=0: %+v", catalog.Pending)
+	}
+	if _, ok := catalog.Pending["702"]; ok {
+		t.Fatalf("icon_yiwanc 与非零 catalog_points_yi 冲突时不应写入 Pending: %+v", catalog.Pending)
+	}
+	if val, ok := catalog.Pending["703"]; !ok || val != 0 {
+		t.Fatalf("一致的 0 计数与 icon_yiwanc 应写入 Pending=0: %+v", catalog.Pending)
+	}
+	if !catalog.Chapters[3].Closed {
+		t.Fatalf("关闭章节状态错误: %+v", catalog.Chapters[3])
+	}
+	if _, ok := catalog.Pending["704"]; ok {
+		t.Fatalf("关闭章节不应写入 Pending: %+v", catalog.Pending)
+	}
+	if _, ok := catalog.Pending["705"]; ok {
+		t.Fatalf("父章节不应串读子章节的 icon_yiwanc: %+v", catalog.Pending)
+	}
+	if val, ok := catalog.Pending["706"]; !ok || val != 0 {
+		t.Fatalf("已完成子章节未写入 Pending=0: %+v", catalog.Pending)
+	}
+	if val, ok := catalog.Pending["707"]; !ok || val != 2 {
+		t.Fatalf("隐藏的 icon_yiwanc 不应与可见待完成计数冲突: %+v", catalog.Pending)
+	}
+	if _, ok := catalog.Pending["708"]; ok {
+		t.Fatalf("仅存在隐藏的 icon_yiwanc 不应写入 Pending=0: %+v", catalog.Pending)
+	}
+}
+
 func TestParseCourseListClosedMetadata(t *testing.T) {
 	page := `<html><body>
 		<div class="course">
@@ -288,6 +478,60 @@ func TestParseCourseListClosedMetadata(t *testing.T) {
 	}
 	if courses[0].PlatformState != "closed" || courses[1].PlatformState != "active" {
 		t.Fatalf("课程结束状态解析错误: %+v", courses)
+	}
+}
+
+func TestParseCourseListSanitizesPlaceholderTeachers(t *testing.T) {
+	page := `<html><body>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=101&clazzid=201&cpi=301">x</a>
+			<span class="course-name" title="空教师课1"></span>
+			<p class="color3" title="null">null</p>
+			<p class="color3">开课时间：2026-09-01</p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=102&clazzid=202&cpi=302">x</a>
+			<span class="course-name" title="空教师课2"></span>
+			<p class="color3" title=" Undefined ">  UNDEFINED  </p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=103&clazzid=203&cpi=303">x</a>
+			<span class="course-name" title="空属性回退文本课"></span>
+			<p class="color3" title="NULL">李老师</p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=104&clazzid=204&cpi=304">x</a>
+			<span class="course-name" title="正常教师课"></span>
+			<p class="color3" title="王教授">王教授</p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=105&clazzid=205&cpi=305">x</a>
+			<span class="course-name" title="含子串教师课"></span>
+			<p class="color3" title="Nullary">Nullary</p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=106&clazzid=206&cpi=306">x</a>
+			<span class="course-name" title="空属性槽位课"></span>
+			<p class="color3" title=""></p>
+			<p class="color3">开课时间：2026-09-01</p>
+		</div>
+		<div class="course">
+			<a href="https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=107&clazzid=207&cpi=307">x</a>
+			<span class="course-name" title="零宽占位符课"></span>
+			<p class="color3" title="&#8203;null">null</p>
+			<p class="color3">开课时间：2026-09-01</p>
+		</div>
+	</body></html>`
+
+	courses, err := ParseCourseList([]byte(page), nil)
+	if err != nil || len(courses) != 7 {
+		t.Fatalf("课程列表解析失败: %+v / %v", courses, err)
+	}
+	wantTeachers := []string{"", "", "李老师", "王教授", "Nullary", "", ""}
+	for i, want := range wantTeachers {
+		if courses[i].Teacher != want {
+			t.Fatalf("课程 %d 教师清洗错误: got=%q want=%q", i, courses[i].Teacher, want)
+		}
 	}
 }
 
